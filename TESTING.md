@@ -468,6 +468,18 @@ If you encounter an unexpected crash, panic, or rendering glitch:
   - **Action:** Open `core/tests/data/1hls.pdb`. Click "File" -> "Export Image (SVG)...": a dialog offers Shape (3D pane / 1:1 / 4:3 / 3:2 / 16:9 / Custom), the width, and Framing (As on screen / Fit all). Export with 16:9 and open the SVG in a browser; export again with Custom 600 x 1000 and "As on screen", then with "Fit all". Do the same from "Export Image (PNG)..." and "Export Animation...".
   - **Expected result:** The picture has the chosen shape (the SVG's `viewBox` and the PNG's pixel size match; 1:1 gives a square, Custom gives exactly the typed size). With "As on screen" the molecule keeps the screen's scale, so a narrow canvas can cut it at the sides; with "Fit all" the whole structure is inside the canvas whatever the shape, in the same viewing direction. Custom with an empty field, or a side outside 16 to 16384 px, shows an error in the status bar and exports nothing. A very large PNG that the graphics adapter cannot draw shows an error. The animation's size is made even (for the encoder). Not tried: very large canvases (memory and time) and what a real printed figure needs (DPI and units are not set).
 
+### 5.27 Exporting side-by-side (SBS) stereo images
+
+- [ ] **Half and Full SBS images (needs a glasses-free 3D display or a side-by-side player):**
+  - **Action:** Open `examples/structures/1ubq.pdb`. Click "File" -> "Export Image (PNG)...", set Stereo to Half SBS (the Angle and Swap eyes rows appear; keep 4° and Normal), keep the other defaults and click "Export...": the suggested file name ends in `-sbs`; save it. Export again with Full SBS. Open both in an image viewer, then show them on the display with its side-by-side mode on.
+  - **Expected result:** The Half SBS image is 2000 px wide (the width chosen in the dialog) and shows two views side by side, each squeezed to half the width; the Full SBS image is 4000 px wide with each view undistorted. The left half is seen from slightly left and the right half from slightly right (the difference is small; the center of the molecule is at the same place in both halves). On the display the molecule looks three-dimensional, with its center on the screen plane. With Swap eyes set to Swapped the depth is reversed. With Stereo Off the export is the same as before. Not verified: how comfortable the default angle (4°) is on a real display.
+- [ ] **SBS animation:**
+  - **Action:** Click "File" -> "Export Animation...", keep Spin, set Stereo to Half SBS, width 1280 px, MP4 on, and export. Play `movie.mp4` in a player that handles side-by-side video with the display's mode on. Try Full SBS as well.
+  - **Expected result:** Every frame has the dialog's width (made even) with Half SBS, and twice that with Full SBS; the molecule turns in 3D. Not verified: the `ffmpeg` encoding of the SBS frames and the browser build.
+- [ ] **Transparent background:**
+  - **Action:** Export with Half SBS and Background Transparent, and open the PNG in a viewer that shows transparency.
+  - **Expected result:** The background is see-through in both halves and the edges of the molecule have no dark outline.
+
 ---
 
 ## 6. Trying a pull request on another machine
