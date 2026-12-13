@@ -1412,27 +1412,51 @@ impl Yui {
                         }
                     };
                 // 描くものの準備は、画面と同じ処理をここで行い、GPU での描画と保存は非同期で行う
-                let primitive = self.offscreen_primitive_with(
-                    width,
-                    height,
-                    options.transparent,
-                    &camera,
-                    &self.surface_batches,
-                );
-                let suggested_name = self.current_workspace_file_name.as_ref().map(|name| {
-                    let stem = std::path::Path::new(name)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("view");
-                    format!("{stem}.png")
-                });
+                let input = if options.stereo.mode == crate::stereo::StereoMode::Off {
+                    crate::png_export::PngExportInput::Mono(Box::new(
+                        self.offscreen_primitive_with(
+                            width,
+                            height,
+                            options.transparent,
+                            &camera,
+                            &self.surface_batches,
+                        ),
+                    ))
+                } else {
+                    let (left_cam, right_cam) = crate::stereo::eye_cameras(
+                        &camera,
+                        options.stereo.angle_deg,
+                        options.stereo.swap_eyes,
+                    );
+                    crate::png_export::PngExportInput::Stereo {
+                        left: Box::new(self.offscreen_primitive_with(
+                            width,
+                            height,
+                            options.transparent,
+                            &left_cam,
+                            &self.surface_batches,
+                        )),
+                        right: Box::new(self.offscreen_primitive_with(
+                            width,
+                            height,
+                            options.transparent,
+                            &right_cam,
+                            &self.surface_batches,
+                        )),
+                        mode: options.stereo.mode,
+                    }
+                };
+                let suggested_name = Some(crate::png_export::suggested_png_file_name(
+                    self.current_workspace_file_name.as_deref(),
+                    options.stereo.mode,
+                ));
                 self.status_message = Some(crate::status_bar::StatusMessage::info(
                     "Choose a file for the PNG; the image is rendered after that...".to_string(),
                 ));
                 Task::perform(
                     crate::png_export::export_png_file(
                         suggested_name,
-                        primitive,
+                        input,
                         width,
                         height,
                         options.smoothing,
@@ -2863,5 +2887,72 @@ mod tests {
         );
         let center_differs = pixels.iter().any(|p| *p != corner);
         assert!(center_differs, "something is drawn");
+    }
+
+    #[test]
+    fn test_png_export_stereo_full_and_half_sbs() {
+        let _gpu = crate::test_gpu::lock();
+        let mut app = Yui::default();
+        let mut state = app.state.clone();
+        load_structure_into_state(&mut state, &read_1hls(), "1hls.pdb").unwrap();
+        app.state = state;
+        app.update_model_atom_ranges();
+
+        let (left_cam, right_cam) = crate::stereo::eye_cameras(&app.state.camera, 6.0, false);
+        let (w, h) = (128, 96);
+        let left_full = app.offscreen_primitive_with(w, h, true, &left_cam, &app.surface_batches);
+        let right_full = app.offscreen_primitive_with(w, h, true, &right_cam, &app.surface_batches);
+        let left_half = app.offscreen_primitive_with(w, h, false, &left_cam, &app.surface_batches);
+        let right_half =
+            app.offscreen_primitive_with(w, h, false, &right_cam, &app.surface_batches);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (full_bytes, fw, fh) =
+            match runtime.block_on(crate::viewport::offscreen::render_stereo_png(
+                left_full,
+                right_full,
+                w,
+                h,
+                2,
+                crate::stereo::StereoMode::FullSbs,
+            )) {
+                Ok(r) => r,
+                Err(e) if e.contains("No graphics adapter") => {
+                    eprintln!("stereo png export: skipped ({e})");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            };
+        assert_eq!((fw, fh), (w * 2, h));
+        let decoder = png::Decoder::new(std::io::Cursor::new(full_bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (w * 2, h));
+        let (pixels, _) = buf[..info.buffer_size()].as_chunks::<4>();
+        // 透明背景が維持され、左右で視差があるため左半分と右半分が完全には一致しない
+        assert_eq!(pixels[0][3], 0);
+        let mut left_half_px = Vec::with_capacity((w * h) as usize);
+        let mut right_half_px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h as usize {
+            let row = y * (fw as usize);
+            left_half_px.extend_from_slice(&pixels[row..row + w as usize]);
+            right_half_px.extend_from_slice(&pixels[row + w as usize..row + fw as usize]);
+        }
+        assert_ne!(left_half_px, right_half_px);
+
+        let (_, hw, hh) = runtime
+            .block_on(crate::viewport::offscreen::render_stereo_png(
+                left_half,
+                right_half,
+                w,
+                h,
+                2,
+                crate::stereo::StereoMode::HalfSbs,
+            ))
+            .unwrap();
+        assert_eq!((hw, hh), (w, h));
     }
 }

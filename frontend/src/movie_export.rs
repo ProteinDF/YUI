@@ -17,6 +17,7 @@ use iced::{Alignment, Element, Length};
 use crate::camera_anim::{ROCK_AMPLITUDE_DEG, ROCK_PERIOD_S, rock_offset_deg};
 use crate::canvas::{CanvasAction, CanvasOptions};
 use crate::motion::{Motion, parse_motion};
+use crate::stereo::{StereoAction, StereoMode, StereoOptions};
 use crate::viewport::camera::orbit_camera;
 use crate::viewport::offscreen::{OffscreenRenderer, downsample_box, encode_png};
 use crate::viewport::primitive::ViewportPrimitive;
@@ -78,7 +79,7 @@ pub const SECONDS_PRESETS: [u32; 3] = [4, 8, 12];
 pub const SMOOTHING_PRESETS: [u32; 2] = [1, 2];
 
 /// 動画の書き出しの設定
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MovieOptions {
     pub source: MovieSource,
     pub fps: u32,
@@ -90,6 +91,8 @@ pub struct MovieOptions {
     pub make_mp4: bool,
     /// キャンバスの形と構図。形が `Custom` のときは、`width` ではなく、指定の幅と高さを使う。
     pub canvas: CanvasOptions,
+    /// 立体視（左右並び）の設定
+    pub stereo: StereoOptions,
 }
 
 impl Default for MovieOptions {
@@ -102,12 +105,13 @@ impl Default for MovieOptions {
             smoothing: 2,
             make_mp4: true,
             canvas: CanvasOptions::default(),
+            stereo: StereoOptions::default(),
         }
     }
 }
 
 /// ダイアログの操作
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MovieDialogAction {
     SetSource(MovieSource),
     SetFps(u32),
@@ -119,6 +123,8 @@ pub enum MovieDialogAction {
     ChooseMotionFile,
     /// キャンバスの形と構図
     Canvas(CanvasAction),
+    /// 立体視の設定
+    Stereo(StereoAction),
     /// 保存先のフォルダを選んで、書き出す
     Start,
     Cancel,
@@ -137,6 +143,7 @@ impl MovieOptions {
             }
             MovieDialogAction::SetMakeMp4(v) => self.make_mp4 = v,
             MovieDialogAction::Canvas(c) => self.canvas.apply(c),
+            MovieDialogAction::Stereo(s) => self.stereo.apply(s),
             _ => {}
         }
     }
@@ -177,6 +184,15 @@ pub fn camera_for_frame(
 pub fn even_size(width: u32, height: u32) -> Option<(u32, u32)> {
     let (w, h) = (width & !1, height & !1);
     (w >= 2 && h >= 2).then_some((w, h))
+}
+
+/// 1 眼ぶんの描画サイズ（偶数）と立体視方式から、書き出されるフレームの最終サイズを返す。
+#[cfg(test)]
+pub fn stereo_output_size(eye_size: (u32, u32), mode: StereoMode) -> (u32, u32) {
+    match mode {
+        StereoMode::Off | StereoMode::HalfSbs => (eye_size.0 & !1, eye_size.1 & !1),
+        StereoMode::FullSbs => (eye_size.0.saturating_mul(2), eye_size.1 & !1),
+    }
 }
 
 /// `k` 枚目（0 始まり）のファイル名
@@ -262,12 +278,62 @@ pub async fn render_frame_png(
     smoothing: u32,
     surface_work: Option<SurfaceWork>,
 ) -> Result<Vec<u8>, String> {
+    render_frame_png_with_stereo(
+        renderer,
+        primitive,
+        None,
+        width,
+        height,
+        smoothing,
+        surface_work,
+    )
+    .await
+}
+
+/// 左右 2 つの視点から 1 枚の SBS フレームを描く入力
+pub struct StereoFramePair {
+    pub left: ViewportPrimitive,
+    pub right: ViewportPrimitive,
+    pub mode: StereoMode,
+}
+
+/// 左右 2 つの視点を描き、`stereo.mode` で 1 枚の SBS PNG バイト列にする。
+pub async fn render_frame_stereo_png(
+    renderer: SharedRenderer,
+    stereo: StereoFramePair,
+    width: u32,
+    height: u32,
+    smoothing: u32,
+    surface_work: Option<SurfaceWork>,
+) -> Result<Vec<u8>, String> {
+    render_frame_png_with_stereo(
+        renderer,
+        stereo.left,
+        Some((stereo.right, stereo.mode)),
+        width,
+        height,
+        smoothing,
+        surface_work,
+    )
+    .await
+}
+
+async fn render_frame_png_with_stereo(
+    renderer: SharedRenderer,
+    primitive: ViewportPrimitive,
+    right: Option<(ViewportPrimitive, StereoMode)>,
+    width: u32,
+    height: u32,
+    smoothing: u32,
+    surface_work: Option<SurfaceWork>,
+) -> Result<Vec<u8>, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         tokio::task::spawn_blocking(move || {
             iced::futures::executor::block_on(render_frame_png_inner(
                 renderer,
                 primitive,
+                right,
                 width,
                 height,
                 smoothing,
@@ -279,8 +345,34 @@ pub async fn render_frame_png(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        render_frame_png_inner(renderer, primitive, width, height, smoothing, surface_work).await
+        render_frame_png_inner(
+            renderer,
+            primitive,
+            right,
+            width,
+            height,
+            smoothing,
+            surface_work,
+        )
+        .await
     }
+}
+
+async fn render_frame_eye(
+    r: &mut OffscreenRenderer,
+    primitive: &ViewportPrimitive,
+    width: u32,
+    height: u32,
+    factor: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let rgba = r.render(primitive, width * factor, height * factor).await?;
+    Ok(downsample_box(
+        &rgba,
+        width * factor,
+        height * factor,
+        factor,
+        false,
+    ))
 }
 
 // 描画器の錠は、描いている間ずっと持つ（1 枚ずつ順に描くので、取り合いにならない）
@@ -288,6 +380,7 @@ pub async fn render_frame_png(
 async fn render_frame_png_inner(
     renderer: SharedRenderer,
     mut primitive: ViewportPrimitive,
+    mut right: Option<(ViewportPrimitive, StereoMode)>,
     width: u32,
     height: u32,
     smoothing: u32,
@@ -296,10 +389,14 @@ async fn render_frame_png_inner(
     if let Some(work) = surface_work {
         let results = crate::surface_render::process_surface_build_requests(&work.requests);
         let entries = work.ctx.entries_from_results(results);
-        primitive.surface_batches = crate::surface_render::SurfaceBatches::build_from_groups(&[
+        let batches = crate::surface_render::SurfaceBatches::build_from_groups(&[
             &entries,
             &work.cube_entries,
         ]);
+        if let Some((ref mut right_prim, _)) = right {
+            right_prim.surface_batches = batches.clone();
+        }
+        primitive.surface_batches = batches;
     }
     let mut r = renderer
         .0
@@ -307,11 +404,16 @@ async fn render_frame_png_inner(
         .map_err(|_| "The renderer is no longer usable".to_string())?;
     let max = r.gpu.device.limits().max_texture_dimension_2d;
     let factor = crate::viewport::offscreen::fit_supersample(width, height, smoothing, max);
-    let rgba = r
-        .render(&primitive, width * factor, height * factor)
-        .await?;
-    let (small, w, h) = downsample_box(&rgba, width * factor, height * factor, factor, false);
-    encode_png(&small, w, h)
+    let (small, w, h) = render_frame_eye(&mut r, &primitive, width, height, factor).await?;
+    match right {
+        None => encode_png(&small, w, h),
+        Some((right_prim, mode)) => {
+            let (right_small, _, _) =
+                render_frame_eye(&mut r, &right_prim, width, height, factor).await?;
+            let (sbs, sw, sh) = crate::stereo::compose_sbs(&small, &right_small, w, h, mode)?;
+            encode_png(&sbs, sw, sh)
+        }
+    }
 }
 
 /// 1 枚を描いて、PNG にして `path` に書く（デスクトップ版）。
@@ -326,6 +428,22 @@ pub async fn render_frame_to_file(
     surface_work: Option<SurfaceWork>,
 ) -> Result<(), String> {
     let png = render_frame_png(renderer, primitive, width, height, smoothing, surface_work).await?;
+    std::fs::write(&path, png).map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+}
+
+/// 左右 2 つの視点を描いて SBS PNG にし、`path` に書く（デスクトップ版）。
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn render_frame_stereo_to_file(
+    renderer: SharedRenderer,
+    stereo: StereoFramePair,
+    width: u32,
+    height: u32,
+    smoothing: u32,
+    path: PathBuf,
+    surface_work: Option<SurfaceWork>,
+) -> Result<(), String> {
+    let png =
+        render_frame_stereo_png(renderer, stereo, width, height, smoothing, surface_work).await?;
     std::fs::write(&path, png).map_err(|e| format!("Failed to write '{}': {e}", path.display()))
 }
 
@@ -550,6 +668,11 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
     if !web {
         body = body.push(mp4);
     }
+    for r in crate::stereo::view_stereo_rows(options.stereo, crate::canvas::chip, move |a| {
+        on_action(MovieDialogAction::Stereo(a))
+    }) {
+        body = body.push(r);
+    }
     let card = container(
         body.push(text(note).size(11)).push(
             row![
@@ -652,6 +775,10 @@ mod tests {
         assert_eq!(even_size(1001, 563), Some((1000, 562)));
         assert_eq!(even_size(1, 100), None);
         assert_eq!(even_size(100, 1), None);
+        let eye = even_size(1001, 563).unwrap();
+        assert_eq!(stereo_output_size(eye, StereoMode::Off), (1000, 562));
+        assert_eq!(stereo_output_size(eye, StereoMode::HalfSbs), (1000, 562));
+        assert_eq!(stereo_output_size(eye, StereoMode::FullSbs), (2000, 562));
     }
 
     #[test]
@@ -672,14 +799,23 @@ mod tests {
         o.apply(MovieDialogAction::SetFps(30));
         o.apply(MovieDialogAction::SetWidth(1920));
         o.apply(MovieDialogAction::SetMakeMp4(false));
+        o.apply(MovieDialogAction::Stereo(StereoAction::Mode(
+            StereoMode::HalfSbs,
+        )));
+        o.apply(MovieDialogAction::Stereo(StereoAction::Angle(2.0)));
+        o.apply(MovieDialogAction::Stereo(StereoAction::SwapEyes(true)));
         assert_eq!(
             (o.source, o.fps, o.width, o.make_mp4),
             (MovieSource::Rock, 30, 1920, false)
         );
+        assert_eq!(o.stereo.mode, StereoMode::HalfSbs);
+        assert_eq!(o.stereo.angle_deg, 2.0);
+        assert!(o.stereo.swap_eyes);
         let before = o;
         o.apply(MovieDialogAction::SetFps(7));
         o.apply(MovieDialogAction::SetWidth(1111));
         o.apply(MovieDialogAction::SetSmoothing(5));
+        o.apply(MovieDialogAction::Stereo(StereoAction::Angle(3.0)));
         o.apply(MovieDialogAction::Start);
         o.apply(MovieDialogAction::Cancel);
         assert_eq!(o, before);

@@ -42,6 +42,7 @@ mod selection;
 mod share_dialog;
 mod state_sync;
 mod status_bar;
+mod stereo;
 mod streams;
 mod structure_tree;
 mod surface_render;
