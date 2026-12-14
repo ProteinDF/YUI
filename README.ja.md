@@ -58,8 +58,11 @@ ProteinDF/QCLObot/ProteinDF_bridge 等の姉妹プロジェクトと同じ **Cal
 **キーボード**
 - Space: 再生 / 一時停止
 - 左 / 右矢印: 1 フレーム戻る / 進む
-- Esc: 選択を外す
+- Esc: 選択を外す（Stereo View 中は終了して元に戻る）
 - Ctrl+S（macOS は Cmd+S）: 開いているテキストファイルを保存
+- `[` / `]`（Stereo View 中）: 立体視の角度を小さく / 大きくする（`2°` / `4°` / `6°`）
+- `x`（Stereo View 中）: 左右の目を入れ替える
+- `m`（Stereo View 中）: Half SBS と Full SBS を切り替える
 
 **ターミナル**
 - 画面をクリック: ターミナルへ入力（枠が水色になる）。ほかの場所をクリックすると戻る
