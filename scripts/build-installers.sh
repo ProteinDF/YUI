@@ -19,11 +19,36 @@ if ! cargo packager --version > /dev/null 2>&1; then
     exit 1
 fi
 
+formats="${1:-}"
 args=(--release)
-[ $# -ge 1 ] && args+=(-f "$1")
+if [ -n "$formats" ]; then
+    args+=(-f "$formats")
+fi
 
 echo "build-installers: packaging yui $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1) (the first release build takes a few minutes)"
-cargo packager "${args[@]}"
+
+status=0
+cargo packager "${args[@]}" || status=$?
+
+if (( status != 0 )); then
+    # Workaround: cargo-packager (observed in v0.11.8) extracts and caches AppRun-x86_64 with
+    # mode 0744, which recent appimagetool (continuous runtime-x86_64) rejects because it requires
+    # at least mode 0755. Since the first run already populates the cache and builds .deb, fix the
+    # cached AppRun permissions and retry only the AppImage format.
+    # Removal condition: remove this entire retry block (and the Linux split in
+    # .github/workflows/release-installers.yml) once cargo-packager ships AppRun-x86_64 with
+    # >= 0755 permissions upstream.
+    apprun="$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
+    if [[ "$(uname -s)" == "Linux" ]] \
+        && [[ -z "$formats" || ",$formats," == *,appimage,* || ",$formats," == *,all,* ]] \
+        && [[ -f "$apprun" ]]; then
+        echo "build-installers: AppImage packaging failed; setting chmod 755 on $apprun (cargo-packager 0744 workaround) and retrying -f appimage"
+        chmod 755 "$apprun"
+        cargo packager --release -f appimage
+    else
+        exit "$status"
+    fi
+fi
 
 echo "build-installers: done"
 ls -l target/packager/ | awk 'NR > 1 && $NF !~ /^\./ {print "  " $5 " bytes  target/packager/" $NF}'

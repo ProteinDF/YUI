@@ -66,8 +66,16 @@ jobs:
         run: cargo install cargo-packager --locked
 
       - name: Build the installers
+        if: runner.os != 'Linux'
         # beforePackagingCommand in frontend/Cargo.toml builds the release binaries first
         run: cargo packager --release -f ${{ matrix.formats }}
+
+      - name: Build the installers (Linux)
+        if: runner.os == 'Linux'
+        # Uses scripts/build-installers.sh, which includes a retry workaround for cargo-packager
+        # caching AppRun-x86_64 with mode 0744 (recent appimagetool requires >= 0755).
+        # Remove this split and keep only the single step above once cargo-packager fixes AppRun upstream.
+        run: ./scripts/build-installers.sh "${{ matrix.formats }}"
 
       - name: Upload the installers
         uses: actions/upload-artifact@v7
