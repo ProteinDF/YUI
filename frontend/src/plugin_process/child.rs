@@ -281,45 +281,71 @@ fn read_loop(
 }
 
 #[cfg(test)]
+/// `cargo build --message-format=json` の標準出力から、指定した `example` の実行ファイルパスを取り出す。
+fn find_example_executable(stdout: &str, name: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if msg.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+        let Some(target) = msg.get("target") else {
+            continue;
+        };
+        if target.get("name").and_then(|v| v.as_str()) != Some(name) {
+            continue;
+        }
+        let is_example = target
+            .get("kind")
+            .and_then(|v| v.as_array())
+            .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("example")));
+        if !is_example {
+            continue;
+        }
+        if let Some(exe) = msg.get("executable").and_then(|v| v.as_str()) {
+            return Some(exe.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 /// テスト用のプラグイン（`examples/yui_test_plugin.rs`）の実行ファイル。`cargo test` はサンプルを
 /// 検査するだけで実行ファイルは作らないので、最初に使うとき、同じ設定で `cargo build` して作る。
 pub(crate) fn test_plugin_path() -> String {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
-        let exe = std::env::current_exe().expect("the test executable");
-        // <target>/<profile>/deps/<test exe>
-        let profile_dir = exe
-            .parent()
-            .and_then(Path::parent)
-            .expect("the profile folder");
-        let name = if cfg!(windows) {
-            "yui_test_plugin.exe"
-        } else {
-            "yui_test_plugin"
-        };
-        let path = profile_dir.join("examples").join(name);
-
         let mut build = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-        build.args([
-            "build",
-            "-p",
-            "yui-frontend",
-            "--example",
-            "yui_test_plugin",
-        ]);
-        if profile_dir.file_name().is_some_and(|n| n == "release") {
+        build
+            .args([
+                "build",
+                "-p",
+                "yui-frontend",
+                "--example",
+                "yui_test_plugin",
+                "--message-format=json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if !cfg!(debug_assertions) {
             build.arg("--release");
         }
-        if let Some(target_dir) = profile_dir.parent() {
-            build.arg("--target-dir").arg(target_dir);
-        }
-        let status = build.status().expect("run cargo build for the test plugin");
+        let output = build
+            .spawn()
+            .expect("run cargo build for the test plugin")
+            .wait_with_output()
+            .expect("wait for cargo build for the test plugin");
         assert!(
-            status.success(),
+            output.status.success(),
             "cargo build --example yui_test_plugin failed"
         );
-        assert!(path.is_file(), "missing {}", path.display());
-        path.to_string_lossy().into_owned()
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let path = find_example_executable(&stdout, "yui_test_plugin").unwrap_or_else(|| {
+            panic!("missing yui_test_plugin executable in cargo build output");
+        });
+        assert!(Path::new(&path).is_file(), "missing {path}");
+        path
     })
     .clone()
 }
@@ -569,6 +595,34 @@ mod tests {
         assert_eq!(
             resolve_program(dir, "./run"),
             Path::new("/plugins/sample/./run")
+        );
+    }
+
+    #[test]
+    fn find_example_executable_extracts_matching_artifact_path() {
+        let out = [
+            r#"{"reason":"compiler-message","message":{}}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"other","kind":["example"]},"executable":"/tmp/other"}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"yui_test_plugin","kind":["lib"]},"executable":null}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"yui_test_plugin","kind":["example"]},"executable":null}"#,
+            r#"{"reason":"compiler-artifact","target":{"name":"yui_test_plugin","kind":["example"]},"executable":"/tmp/target/debug/examples/yui_test_plugin"}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            find_example_executable(&out, "yui_test_plugin").as_deref(),
+            Some("/tmp/target/debug/examples/yui_test_plugin")
+        );
+    }
+
+    #[test]
+    fn find_example_executable_skips_null_and_unescapes_path() {
+        let only_null = r#"{"reason":"compiler-artifact","target":{"name":"yui_test_plugin","kind":["example"]},"executable":null}"#;
+        assert_eq!(find_example_executable(only_null, "yui_test_plugin"), None);
+
+        let escaped = r#"{"reason":"compiler-artifact","target":{"name":"yui_test_plugin","kind":["example"]},"executable":"C:\\work\\yui \"test\"\\yui_test_plugin.exe"}"#;
+        assert_eq!(
+            find_example_executable(escaped, "yui_test_plugin").as_deref(),
+            Some(r#"C:\work\yui "test"\yui_test_plugin.exe"#)
         );
     }
 }

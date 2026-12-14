@@ -644,18 +644,16 @@ fn parse_render_settings(
 /// フォントのファミリー名が使えるか。同梱のフォントは常に使える。
 /// ネイティブ版では OS に入っているフォントも調べる。ブラウザ版では同梱のフォントだけ。
 pub fn family_available(name: &str) -> bool {
-    if is_bundled_family(name) {
-        return true;
-    }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        installed_families()
-            .iter()
-            .any(|f| f.eq_ignore_ascii_case(name))
+        is_bundled_family(name)
+            || installed_families()
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(name))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        false
+        is_bundled_family(name)
     }
 }
 
