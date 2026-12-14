@@ -34,19 +34,38 @@ if (( status != 0 )); then
     # Workaround: cargo-packager (observed in v0.11.8) extracts and caches AppRun-x86_64 with
     # mode 0744, which recent appimagetool (continuous runtime-x86_64) rejects because it requires
     # at least mode 0755. Since the first run already populates the cache and builds .deb, fix the
-    # cached AppRun permissions and retry only the AppImage format.
+    # cached AppRun permissions and retry only the AppImage format when group or other lacks +x.
     # Removal condition: remove this entire retry block (and the Linux split in
     # .github/workflows/release-installers.yml) once cargo-packager ships AppRun-x86_64 with
     # >= 0755 permissions upstream.
     apprun="$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
-    if [[ "$(uname -s)" == "Linux" ]] \
-        && [[ -z "$formats" || ",$formats," == *,appimage,* || ",$formats," == *,all,* ]] \
-        && [[ -f "$apprun" ]]; then
-        echo "build-installers: AppImage packaging failed; setting chmod 755 on $apprun (cargo-packager 0744 workaround) and retrying -f appimage"
-        chmod 755 "$apprun"
-        cargo packager --release -f appimage
-    else
+    if [[ "$(uname -s)" != "Linux" ]] \
+        || [[ -n "$formats" && ",$formats," != *,appimage,* && ",$formats," != *,all,* ]] \
+        || [[ ! -f "$apprun" ]]; then
         exit "$status"
+    fi
+
+    perm="$(stat -c %a "$apprun")"
+    if (( (8#$perm & 8#011) == 8#011 )); then
+        exit "$status"
+    fi
+
+    echo "build-installers: AppImage packaging failed; setting chmod 755 on $apprun (was $perm, cargo-packager 0744 workaround) and retrying -f appimage"
+    chmod 755 "$apprun"
+    cargo packager --release -f appimage
+
+    if [[ -z "$formats" || ",$formats," == *,deb,* || ",$formats," == *,all,* ]]; then
+        has_deb=0
+        for deb in target/packager/*.deb; do
+            if [[ -f "$deb" ]]; then
+                has_deb=1
+                break
+            fi
+        done
+        if (( has_deb == 0 )); then
+            echo "build-installers: AppImage retry succeeded, but expected .deb package is missing under target/packager/" >&2
+            exit 1
+        fi
     fi
 fi
 
