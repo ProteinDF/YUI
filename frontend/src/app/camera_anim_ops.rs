@@ -202,6 +202,10 @@ impl Yui {
         camera: yui_core::state::CameraState,
         continuous: bool,
     ) {
+        if self.stereo_view.is_some() {
+            self.state.camera = camera;
+            return;
+        }
         if self.camera_link && continuous {
             self.store_camera(other(id), camera.clone());
         }

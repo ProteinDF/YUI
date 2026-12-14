@@ -177,10 +177,10 @@ Graphs of calculation results whose points can be selected in the plot and in th
 - **Phase 6l-ii — Graphs from `ProteinDF_pytools` (Complete for the Mulliken charge difference).** Read the plot data (YAML; JSON only as a transitional measure) that `ProteinDF_pytools` writes, link each point to an atom (checked by the number of atoms and their elements, because the format carries no coordinates), and select in both directions. Done: reading the JSON, the atom map (refused unless the atom count and every element agree), File → "Open Plot (pytools JSON)..." with the plot tab, and selecting in both directions. Not yet: orbitals and energy levels, other graphs, and a check with a real `pdf-plot-pop.py` file and in a real window. Graphs whose points are not atoms (orbitals, energy levels) come later.
 - **Phase 6l-iii — Ramachandran plot (Complete).** Select residues from the φ/ψ plot (View → "Ramachandran Plot"): the angles from `proteindf-bridge`, one point per residue of the active model, a click selects the whole residue. Measured with 78,000 atoms: 10 ms to compute the points once, then about 2 ms per redraw and 0.6 ms per click (release build). Clicking in a real window with a loaded structure is not yet checked by hand.
 
-### Phase 6m — Stereoscopic (side-by-side) output (In progress)
+### Phase 6m — Stereoscopic (side-by-side) output (Implemented; the look on a real display is not checked)
 For glasses-free 3D displays (checked first with Owl3D Shift) and side-by-side players.
 - **Phase 6m-i — SBS image and animation export (Implemented; the look on a real display is not checked).** File → "Export Image (PNG)..." and "Export Animation..." take a Stereo choice (Half SBS / Full SBS), the angle between the views (2° / 4° / 6°) and Swap eyes (`frontend/src/stereo.rs`; architecture §4.6).
-- **Phase 6m-ii — Live side-by-side drawing in the 3D pane (In progress; design in architecture §8.14).** Draw the two views in the 3D pane, full screen for the display, and keep the mouse controls.
+- **Phase 6m-ii — Live side-by-side drawing (Implemented; architecture §8.14).** View → "Stereo View (SBS)" draws the two views side by side over the whole window, full screen for the display, with the mouse controls and keys for the angle, Swap eyes and Half / Full SBS. Not done: picking atoms by clicking, head tracking, the browser build.
 
 ### Phase 7 — QCLObot integration & canonical-MO research features (Not started)
 - Chapter 11 (`.QCLO.yaml` playbook, step playback, bidirectional tree/YAML/3D linking, `modeler.yml` DAG view).

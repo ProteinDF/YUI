@@ -460,6 +460,21 @@ impl Yui {
             Message::WindowResized(size) => {
                 self.window_size = size;
             }
+            Message::StereoViewEnter => {
+                task = self.enter_stereo_view();
+            }
+            Message::StereoViewExit => {
+                task = self.exit_stereo_view();
+            }
+            Message::StereoViewWindowMode { id, mode } => {
+                task = self.apply_stereo_window_mode(id, mode);
+            }
+            Message::StereoViewKey(key) => {
+                task = self.handle_stereo_view_key(key);
+            }
+            Message::StereoNoticeTick => {
+                self.handle_stereo_notice_tick(iced::time::Instant::now());
+            }
             Message::StructureTreeAction(action) => {
                 let sig_before = crate::surface_render::extract_surface_geometry_signature(
                     &self.state.representations,
@@ -966,6 +981,14 @@ impl Yui {
             MenuAction::ViewToggleCameraLink => {
                 self.active_menu = None;
                 self.toggle_camera_link();
+            }
+            MenuAction::ViewStereoView => {
+                self.active_menu = None;
+                return if self.stereo_view.is_some() {
+                    self.exit_stereo_view()
+                } else {
+                    self.enter_stereo_view()
+                };
             }
             MenuAction::FileNewTextFile => {
                 self.active_menu = None;

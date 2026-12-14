@@ -58,8 +58,11 @@ The same list is in the app under **Help → Mouse & Keyboard...**.
 **Keyboard**
 - Space: play / pause
 - Left / Right arrow: previous / next frame
-- Esc: clear the selection
+- Esc: clear the selection (or exit Stereo View)
 - Ctrl+S (Cmd+S on macOS): save the open text file
+- `[` / `]` (Stereo View): decrease / increase the stereo angle (`2°` / `4°` / `6°`)
+- `x` (Stereo View): swap left and right eyes
+- `m` (Stereo View): switch between Half SBS and Full SBS
 
 **Terminal**
 - Click the screen: type into the terminal (cyan border); click elsewhere to stop

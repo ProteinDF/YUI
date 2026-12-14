@@ -254,6 +254,19 @@ pub enum Message {
     SaveSelectionAsNamed,
     /// ウィンドウの大きさが変わった（起動時の大きさも、この形で届く）
     WindowResized(iced::Size),
+    /// ライブ Stereo View（全画面の左右並び）に入る
+    StereoViewEnter,
+    /// ライブ Stereo View から出る
+    StereoViewExit,
+    /// Stereo View に入るときに取得した元のウィンドウモードとウィンドウ ID
+    StereoViewWindowMode {
+        id: iced::window::Id,
+        mode: iced::window::Mode,
+    },
+    /// Stereo View 中のキーボード操作
+    StereoViewKey(crate::stereo::StereoViewKey),
+    /// Stereo View の画面上通知（3 秒後に消す）の確認タイマー
+    StereoNoticeTick,
     SurfaceGenerated {
         generation: u64,
         results: Vec<crate::surface_render::SurfaceBuildResult>,

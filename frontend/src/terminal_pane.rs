@@ -399,6 +399,13 @@ impl TerminalPaneState {
         }
     }
 
+    /// ターミナルへのキー入力を外す（Stereo View へ入るときなど）
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn clear_focus(&mut self) {
+        self.focused = false;
+        self.click_seen = false;
+    }
+
     /// 画面の大きさに合わせて、行と桁を変える。変わったら、端末（PTY）にも伝える。
     fn resize_to(&mut self, size: Size) {
         let (rows, cols) = grid_for(size);

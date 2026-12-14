@@ -961,3 +961,35 @@ fn test_terminal_shows_the_composing_text_at_the_cursor() {
     assert!(app.terminal_pane.is_composing());
     shot(&app, "terminal-preedit");
 }
+
+#[test]
+fn test_stereo_view_menu_hides_chrome_and_shows_notice_on_both_halves() {
+    let mut app = app_with_structure();
+    // View メニューは項目が多いため、スクロール領域の外に出ない十分な高さでメニュー項目をクリックする
+    app.window_size = iced::Size::new(1024.0, 1400.0);
+    assert!(click(&mut app, "View"), "the View button is on the screen");
+    assert!(visible(&app, "Stereo View (SBS)"));
+    {
+        let _gpu = crate::test_gpu::lock();
+        let mut ui =
+            iced_test::Simulator::with_size(iced::Settings::default(), app.window_size, app.view());
+        ui.click("Stereo View (SBS)")
+            .expect("the menu item enters Stereo View");
+        for m in ui.into_messages().collect::<Vec<_>>() {
+            let _ = app.update(m);
+        }
+    }
+    assert!(app.stereo_view.is_some());
+    // メニューバーとステータスバーは隠れ、左右両方の半分の同じ文字の通知が画面に出る
+    assert!(!visible(&app, "File"));
+    let notice = app
+        .stereo_view
+        .as_ref()
+        .unwrap()
+        .notice
+        .as_ref()
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(count(&app, &notice), 2);
+}
