@@ -480,6 +480,18 @@ If you encounter an unexpected crash, panic, or rendering glitch:
   - **Action:** Export with Half SBS and Background Transparent, and open the PNG in a viewer that shows transparency.
   - **Expected result:** The background is see-through in both halves and the edges of the molecule have no dark outline.
 
+### 5.28 Stereo View (live side-by-side)
+
+- [ ] **Entering and leaving:**
+  - **Action:** Open `examples/structures/1ubq.pdb`. Click "View" -> "Stereo View (SBS)". Then press Esc. Also try the menu item with no structure open (File -> New first).
+  - **Expected result:** The window goes full screen; the menus, panes and status bar are hidden; the window shows two 3D views side by side (each squeezed to half the width in Half SBS), and a line such as `Half SBS  4°  Normal ...` appears at the bottom left of both halves for about 3 seconds. Esc restores the previous window size and the normal layout, and Esc does not clear the selection. With no structure open, the status bar says no structure is loaded and nothing changes.
+- [ ] **On a glasses-free 3D display:**
+  - **Action:** Move the window to the display (for example Owl3D Shift) and turn its side-by-side mode on (Half-SBS). Drag in the left half and in the right half; scroll the wheel. Press `[` and `]`, then `x`, then `m` (and switch the display to Full-SBS).
+  - **Expected result:** The molecule looks three-dimensional and is not stretched. Dragging or scrolling in either half turns or zooms both halves together. `[` / `]` make the depth weaker / stronger (2°, 4°, 6°; they stop at the ends), `x` reverses the depth, `m` switches between Half and Full SBS (in Full SBS each half keeps its own aspect ratio), and each key shows the new setting for about 3 seconds. Not verified: how comfortable the default angle (4°) is, the window resizing while on, a second monitor, and the full-screen change on each operating system.
+- [ ] **Clicks and the browser build:**
+  - **Action:** Click atoms in Stereo View. Open the web build and look at the View menu.
+  - **Expected result:** Clicks only move the camera (nothing is selected, no context menu). The browser build has no "Stereo View (SBS)" item.
+
 ---
 
 ## 6. Trying a pull request on another machine
