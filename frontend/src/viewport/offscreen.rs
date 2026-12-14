@@ -204,7 +204,7 @@ async fn render_rgba_with(
 }
 
 /// sRGB の 8 ビットの値 → 線形の値
-fn srgb_to_linear(v: u8) -> f32 {
+pub(crate) fn srgb_to_linear(v: u8) -> f32 {
     let c = v as f32 / 255.0;
     if c <= 0.04045 {
         c / 12.92
@@ -214,7 +214,7 @@ fn srgb_to_linear(v: u8) -> f32 {
 }
 
 /// 線形の値 → sRGB の 8 ビットの値
-fn linear_to_srgb(l: f32) -> u8 {
+pub(crate) fn linear_to_srgb(l: f32) -> u8 {
     let l = l.clamp(0.0, 1.0);
     let c = if l <= 0.003_130_8 {
         l * 12.92
@@ -331,6 +331,27 @@ pub fn fit_supersample(width: u32, height: u32, requested: u32, max_dimension: u
 /// 一度に描く画素数の上限（RGBA 8 ビットで約 256 MB。深度と読み戻しにも同じ大きさが要る）
 const MAX_RENDER_PIXELS: u64 = 64_000_000;
 
+/// 1 眼ぶんを GPU で描いて、ボックスフィルタで縮小した RGBA 列を返す
+async fn render_rgba_for_eye(
+    gpu: &OffscreenGpu,
+    primitive: &ViewportPrimitive,
+    width: u32,
+    height: u32,
+    factor: u32,
+    transparent: bool,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let rgba = render_rgba(gpu, primitive, width * factor, height * factor)
+        .await
+        .map_err(|e| format!("{e} (adapter: {})", gpu.info))?;
+    Ok(downsample_box(
+        &rgba,
+        width * factor,
+        height * factor,
+        factor,
+        transparent,
+    ))
+}
+
 async fn render_png_inner(
     primitive: &ViewportPrimitive,
     width: u32,
@@ -341,11 +362,61 @@ async fn render_png_inner(
     let gpu = request_gpu().await?;
     let max = gpu.device.limits().max_texture_dimension_2d;
     let factor = fit_supersample(width, height, supersample, max);
-    let rgba = render_rgba(&gpu, primitive, width * factor, height * factor)
-        .await
-        .map_err(|e| format!("{e} (adapter: {})", gpu.info))?;
-    let (small, w, h) = downsample_box(&rgba, width * factor, height * factor, factor, transparent);
+    let (small, w, h) =
+        render_rgba_for_eye(&gpu, primitive, width, height, factor, transparent).await?;
     Ok((encode_png(&small, w, h)?, w, h))
+}
+
+/// 左右の視点（各 `width` x `height`）をそれぞれ描いて縮め、SBS で 1 枚の PNG にする
+pub async fn render_stereo_png(
+    left: ViewportPrimitive,
+    right: ViewportPrimitive,
+    width: u32,
+    height: u32,
+    supersample: u32,
+    mode: crate::stereo::StereoMode,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let transparent = !left.draw_background;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::task::spawn_blocking(move || {
+            iced::futures::executor::block_on(render_stereo_png_inner(
+                &left,
+                &right,
+                width,
+                height,
+                supersample,
+                transparent,
+                mode,
+            ))
+        })
+        .await
+        .map_err(|e| format!("The image could not be rendered: {e}"))?
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        render_stereo_png_inner(&left, &right, width, height, supersample, transparent, mode).await
+    }
+}
+
+async fn render_stereo_png_inner(
+    left: &ViewportPrimitive,
+    right: &ViewportPrimitive,
+    width: u32,
+    height: u32,
+    supersample: u32,
+    transparent: bool,
+    mode: crate::stereo::StereoMode,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let gpu = request_gpu().await?;
+    let max = gpu.device.limits().max_texture_dimension_2d;
+    let factor = fit_supersample(width, height, supersample, max);
+    let (left_rgba, lw, lh) =
+        render_rgba_for_eye(&gpu, left, width, height, factor, transparent).await?;
+    let (right_rgba, _, _) =
+        render_rgba_for_eye(&gpu, right, width, height, factor, transparent).await?;
+    let (sbs, w, h) = crate::stereo::compose_sbs(&left_rgba, &right_rgba, lw, lh, mode)?;
+    Ok((encode_png(&sbs, w, h)?, w, h))
 }
 
 #[cfg(test)]

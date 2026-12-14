@@ -10,6 +10,7 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::canvas::{CanvasAction, CanvasOptions};
+use crate::stereo::{StereoAction, StereoMode, StereoOptions};
 use crate::viewport::primitive::ViewportPrimitive;
 
 /// 幅の候補（ピクセル）
@@ -18,7 +19,7 @@ pub const WIDTH_PRESETS: [u32; 4] = [1000, 2000, 3000, 4000];
 pub const SMOOTHING_PRESETS: [u32; 3] = [1, 2, 3];
 
 /// PNG の書き出しの設定
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PngOptions {
     /// 画像の幅（ピクセル）。高さは、ウィンドウの縦横比から決める。
     pub width: u32,
@@ -28,6 +29,8 @@ pub struct PngOptions {
     pub transparent: bool,
     /// キャンバスの形と構図。形が `Custom` のときは、`width` ではなく、指定の幅と高さを使う。
     pub canvas: CanvasOptions,
+    /// 立体視（左右並び）の設定
+    pub stereo: StereoOptions,
 }
 
 impl Default for PngOptions {
@@ -37,18 +40,21 @@ impl Default for PngOptions {
             smoothing: 2,
             transparent: false,
             canvas: CanvasOptions::default(),
+            stereo: StereoOptions::default(),
         }
     }
 }
 
 /// 書き出しのダイアログの操作
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PngDialogAction {
     SetWidth(u32),
     SetSmoothing(u32),
     SetTransparent(bool),
     /// キャンバスの形と構図
     Canvas(CanvasAction),
+    /// 立体視の設定
+    Stereo(StereoAction),
     /// 保存先を選んで、書き出す
     Export,
     Cancel,
@@ -65,6 +71,7 @@ impl PngOptions {
             }
             PngDialogAction::SetTransparent(t) => self.transparent = t,
             PngDialogAction::Canvas(c) => self.canvas.apply(c),
+            PngDialogAction::Stereo(s) => self.stereo.apply(s),
             _ => {}
         }
     }
@@ -121,6 +128,11 @@ pub fn view_png_dialog<'a, Message: Clone + 'a>(
     ]
     .spacing(6);
 
+    let stereo_rows =
+        crate::stereo::view_stereo_rows(options.stereo, crate::canvas::chip, move |a| {
+            on_action(PngDialogAction::Stereo(a))
+        });
+
     let mut body = column![text("Export Image (PNG)").size(14)].spacing(10);
     for r in canvas_rows {
         body = body.push(r);
@@ -129,10 +141,14 @@ pub fn view_png_dialog<'a, Message: Clone + 'a>(
     if options.canvas.shape != crate::canvas::CanvasShape::Custom {
         body = body.push(widths.align_y(Alignment::Center));
     }
+    body = body
+        .push(smoothing.align_y(Alignment::Center))
+        .push(background.align_y(Alignment::Center));
+    for r in stereo_rows {
+        body = body.push(r);
+    }
     let card = container(
-        body.push(smoothing.align_y(Alignment::Center))
-            .push(background.align_y(Alignment::Center))
-            .push(
+        body.push(
             text("Smoothing draws larger and averages down; it is lowered automatically for very large images.")
                 .size(11))
             .push(
@@ -153,10 +169,29 @@ pub fn view_png_dialog<'a, Message: Clone + 'a>(
     container(card).center(Length::Fill).into()
 }
 
-/// 保存ダイアログを開き、`primitive` を描いて PNG で書き出す。キャンセルは `Ok(None)`。
+/// 保存ダイアログで提案する PNG のファイル名（立体視のときは `-sbs` を付ける）
+pub fn suggested_png_file_name(workspace_file_name: Option<&str>, mode: StereoMode) -> String {
+    let stem = workspace_file_name
+        .and_then(|name| std::path::Path::new(name).file_stem()?.to_str())
+        .unwrap_or("view");
+    let suffix = if mode == StereoMode::Off { "" } else { "-sbs" };
+    format!("{stem}{suffix}.png")
+}
+
+/// PNG 書き出しの描画入力（単眼または左右立体視）
+pub enum PngExportInput {
+    Mono(Box<ViewportPrimitive>),
+    Stereo {
+        left: Box<ViewportPrimitive>,
+        right: Box<ViewportPrimitive>,
+        mode: StereoMode,
+    },
+}
+
+/// 保存ダイアログを開き、`input` を描いて PNG で書き出す。キャンセルは `Ok(None)`。
 pub async fn export_png_file(
     suggested_name: Option<String>,
-    primitive: ViewportPrimitive,
+    input: PngExportInput,
     width: u32,
     height: u32,
     smoothing: u32,
@@ -169,8 +204,17 @@ pub async fn export_png_file(
     };
     let file_name = handle.file_name();
 
-    let (png, _, _) =
-        crate::viewport::offscreen::render_png(primitive, width, height, smoothing).await?;
+    let (png, _, _) = match input {
+        PngExportInput::Mono(primitive) => {
+            crate::viewport::offscreen::render_png(*primitive, width, height, smoothing).await?
+        }
+        PngExportInput::Stereo { left, right, mode } => {
+            crate::viewport::offscreen::render_stereo_png(
+                *left, *right, width, height, smoothing, mode,
+            )
+            .await?
+        }
+    };
 
     #[cfg(not(target_arch = "wasm32"))]
     let path = Some(handle.path().to_path_buf());
@@ -195,18 +239,47 @@ mod tests {
         o.apply(PngDialogAction::SetWidth(4000));
         o.apply(PngDialogAction::SetSmoothing(3));
         o.apply(PngDialogAction::SetTransparent(true));
+        o.apply(PngDialogAction::Stereo(StereoAction::Mode(
+            StereoMode::FullSbs,
+        )));
+        o.apply(PngDialogAction::Stereo(StereoAction::Angle(6.0)));
+        o.apply(PngDialogAction::Stereo(StereoAction::SwapEyes(true)));
         assert_eq!((o.width, o.smoothing, o.transparent), (4000, 3, true));
+        assert_eq!(o.stereo.mode, StereoMode::FullSbs);
+        assert_eq!(o.stereo.angle_deg, 6.0);
+        assert!(o.stereo.swap_eyes);
         // 候補にない値、保存・取り消しは、設定を変えない
         let before = o;
         o.apply(PngDialogAction::SetWidth(1234));
         o.apply(PngDialogAction::SetSmoothing(9));
+        o.apply(PngDialogAction::Stereo(StereoAction::Angle(5.0)));
         o.apply(PngDialogAction::Export);
         o.apply(PngDialogAction::Cancel);
         assert_eq!(o, before);
     }
 
     #[test]
+    fn test_suggested_png_file_name_adds_sbs_suffix_when_enabled() {
+        assert_eq!(suggested_png_file_name(None, StereoMode::Off), "view.png");
+        assert_eq!(
+            suggested_png_file_name(None, StereoMode::HalfSbs),
+            "view-sbs.png"
+        );
+        assert_eq!(
+            suggested_png_file_name(Some("1hls.pdb"), StereoMode::Off),
+            "1hls.png"
+        );
+        assert_eq!(
+            suggested_png_file_name(Some("1hls.pdb"), StereoMode::FullSbs),
+            "1hls-sbs.png"
+        );
+    }
+
+    #[test]
     fn test_dialog_view_builds() {
         let _: Element<'_, PngDialogAction> = view_png_dialog(PngOptions::default(), |a| a);
+        let mut sbs = PngOptions::default();
+        sbs.stereo.mode = StereoMode::HalfSbs;
+        let _: Element<'_, PngDialogAction> = view_png_dialog(sbs, |a| a);
     }
 }

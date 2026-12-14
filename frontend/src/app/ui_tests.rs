@@ -534,6 +534,61 @@ fn test_animation_dialog_offers_frames_only_for_a_multi_model_structure() {
 }
 
 #[test]
+fn test_stereo_options_in_png_and_animation_dialogs() {
+    use crate::stereo::StereoMode;
+
+    // PNG ダイアログ: Off では Angle / Swap eyes は出ない。Half SBS / Full SBS で出て操作できる。
+    let mut app = app_with_structure();
+    open_file_menu_item(&mut app, "Export Image (PNG)...");
+    assert!(visible(&app, "Stereo"));
+    assert!(!visible(&app, "Angle"));
+    assert!(!visible(&app, "Swap eyes"));
+
+    assert!(click(&mut app, "Half SBS"));
+    assert_eq!(app.png_options.stereo.mode, StereoMode::HalfSbs);
+    assert!(visible(&app, "Angle"));
+    assert!(visible(&app, "Swap eyes"));
+    shot(&app, "png_dialog_stereo_sbs");
+
+    assert!(click(&mut app, "6°"));
+    assert!(click(&mut app, "Swapped"));
+    assert_eq!(app.png_options.stereo.angle_deg, 6.0);
+    assert!(app.png_options.stereo.swap_eyes);
+
+    assert!(click(&mut app, "Full SBS"));
+    assert_eq!(app.png_options.stereo.mode, StereoMode::FullSbs);
+    assert!(visible(&app, "Angle"));
+
+    // Smoothing にも "Off" があるため、末尾の Stereo 行の "Off" を押す
+    assert!(click_last(&mut app, "Off"));
+    assert_eq!(app.png_options.stereo.mode, StereoMode::Off);
+    assert!(!visible(&app, "Angle"));
+    assert!(!visible(&app, "Swap eyes"));
+    assert!(click(&mut app, "Cancel"));
+
+    // Animation ダイアログでも同様
+    open_file_menu_item(&mut app, "Export Animation...");
+    assert!(visible(&app, "Stereo"));
+    assert!(!visible(&app, "Angle"));
+    assert!(!visible(&app, "Swap eyes"));
+
+    assert!(click(&mut app, "Full SBS"));
+    assert_eq!(app.movie_options.stereo.mode, StereoMode::FullSbs);
+    assert!(visible(&app, "Angle"));
+    assert!(visible(&app, "Swap eyes"));
+    assert!(click(&mut app, "2°"));
+    assert!(click(&mut app, "Swapped"));
+    assert_eq!(app.movie_options.stereo.angle_deg, 2.0);
+    assert!(app.movie_options.stereo.swap_eyes);
+
+    assert!(click_last(&mut app, "Off"));
+    assert_eq!(app.movie_options.stereo.mode, StereoMode::Off);
+    assert!(!visible(&app, "Angle"));
+    assert!(!visible(&app, "Swap eyes"));
+    assert!(click(&mut app, "Cancel"));
+}
+
+#[test]
 fn test_representation_card_controls() {
     let mut app = app_with_structure();
     let before = app.state.representations.len();

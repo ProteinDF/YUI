@@ -59,6 +59,9 @@ impl MovieJob {
 /// 1 枚ぶんの依頼（描くものの準備ができたもの）
 pub(crate) struct FrameRequest {
     pub primitive: crate::viewport::primitive::ViewportPrimitive,
+    /// 立体視（SBS）のときの右目側の描画準備（`StereoMode::Off` では `None`）
+    pub right_primitive: Option<crate::viewport::primitive::ViewportPrimitive>,
+    pub stereo_mode: crate::stereo::StereoMode,
     /// 書き込み先のファイル。メモリに溜める書き出しでは `None`（ブラウザ版は、いつも `None`）
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub path: Option<PathBuf>,
@@ -402,9 +405,27 @@ impl Yui {
         } else {
             self.surface_batches.clone()
         };
-        let primitive = self.offscreen_primitive_with(size.0, size.1, false, &camera, &surfaces);
+        let (primitive, right_primitive) = if options.stereo.mode == crate::stereo::StereoMode::Off
+        {
+            (
+                self.offscreen_primitive_with(size.0, size.1, false, &camera, &surfaces),
+                None,
+            )
+        } else {
+            let (left_cam, right_cam) = crate::stereo::eye_cameras(
+                &camera,
+                options.stereo.angle_deg,
+                options.stereo.swap_eyes,
+            );
+            (
+                self.offscreen_primitive_with(size.0, size.1, false, &left_cam, &surfaces),
+                Some(self.offscreen_primitive_with(size.0, size.1, false, &right_cam, &surfaces)),
+            )
+        };
         Some(FrameRequest {
             primitive,
+            right_primitive,
+            stereo_mode: options.stereo.mode,
             path,
             size,
             smoothing: options.smoothing,
@@ -646,28 +667,61 @@ async fn render_one(
 ) -> Result<Option<Vec<u8>>, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(path) = request.path {
-        return crate::movie_export::render_frame_to_file(
+        return match request.right_primitive {
+            None => crate::movie_export::render_frame_to_file(
+                renderer,
+                request.primitive,
+                request.size.0,
+                request.size.1,
+                request.smoothing,
+                path,
+                request.surface_work,
+            )
+            .await
+            .map(|()| None),
+            Some(right) => crate::movie_export::render_frame_stereo_to_file(
+                renderer,
+                crate::movie_export::StereoFramePair {
+                    left: request.primitive,
+                    right,
+                    mode: request.stereo_mode,
+                },
+                request.size.0,
+                request.size.1,
+                request.smoothing,
+                path,
+                request.surface_work,
+            )
+            .await
+            .map(|()| None),
+        };
+    }
+    match request.right_primitive {
+        None => crate::movie_export::render_frame_png(
             renderer,
             request.primitive,
             request.size.0,
             request.size.1,
             request.smoothing,
-            path,
             request.surface_work,
         )
         .await
-        .map(|()| None);
+        .map(Some),
+        Some(right) => crate::movie_export::render_frame_stereo_png(
+            renderer,
+            crate::movie_export::StereoFramePair {
+                left: request.primitive,
+                right,
+                mode: request.stereo_mode,
+            },
+            request.size.0,
+            request.size.1,
+            request.smoothing,
+            request.surface_work,
+        )
+        .await
+        .map(Some),
     }
-    crate::movie_export::render_frame_png(
-        renderer,
-        request.primitive,
-        request.size.0,
-        request.size.1,
-        request.smoothing,
-        request.surface_work,
-    )
-    .await
-    .map(Some)
 }
 
 /// ffmpeg を自分で動かすための、1 行の例
@@ -1280,5 +1334,43 @@ mod tests {
             "the surface changes the picture"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_movie_next_request_builds_stereo_eyes_and_keeps_mono_for_off() {
+        let mut app = app_with("1hls.pdb");
+        let base_cam = app.state.camera.clone();
+
+        // Off のときは right_primitive が None で、視点は camera_for_frame と一致
+        app.movie = Some(job(&app, MovieSource::Spin, 4, PathBuf::from(".")));
+        let mono = app.movie_next_request().expect("mono request");
+        assert!(mono.right_primitive.is_none());
+        assert_eq!(mono.stereo_mode, crate::stereo::StereoMode::Off);
+        assert_eq!(
+            mono.primitive.camera,
+            camera_for_frame(&base_cam, MovieSource::Spin, 0, 4)
+        );
+
+        // FullSbs / HalfSbs では左右の視点が eye_cameras と一致し、swap_eyes も反映される
+        for (mode, swap) in [
+            (crate::stereo::StereoMode::HalfSbs, false),
+            (crate::stereo::StereoMode::FullSbs, true),
+        ] {
+            let mut j = job(&app, MovieSource::Spin, 4, PathBuf::from("."));
+            j.next = 1;
+            j.options.stereo = crate::stereo::StereoOptions {
+                mode,
+                angle_deg: 6.0,
+                swap_eyes: swap,
+            };
+            app.movie = Some(j);
+            let req = app.movie_next_request().expect("stereo request");
+            let right = req.right_primitive.expect("right primitive");
+            assert_eq!(req.stereo_mode, mode);
+            let frame_cam = camera_for_frame(&base_cam, MovieSource::Spin, 1, 4);
+            let (exp_l, exp_r) = crate::stereo::eye_cameras(&frame_cam, 6.0, swap);
+            assert_eq!(req.primitive.camera, exp_l);
+            assert_eq!(right.camera, exp_r);
+        }
     }
 }
