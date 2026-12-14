@@ -30,6 +30,26 @@ pub struct ViewportPrimitive {
     /// SSAO の強さ（0 でオフ。オフのときは、SSAO のパスを動かさない）と、遮蔽を探す半径（Å）
     pub(crate) ssao_strength: f32,
     pub(crate) ssao_radius: f32,
+    /// 投影に使う縦横比の上書き（`None` のときは `bounds` の縦横比）
+    pub(crate) aspect_override: Option<f32>,
+}
+
+/// 投影やフィットに使う縦横比。`aspect_override` が正の有限値ならそれを優先し、
+/// そうでなければ `bounds` から求める（`bounds` も不正なときは 1.0）。
+pub(crate) fn effective_aspect(aspect_override: Option<f32>, bounds: Rectangle) -> f32 {
+    if let Some(a) = aspect_override
+        && a.is_finite()
+        && a > 0.0
+    {
+        return a;
+    }
+    if bounds.width.is_finite() && bounds.width > 0.0 && bounds.height.is_finite() {
+        let a = bounds.width / bounds.height.max(1.0);
+        if a.is_finite() && a > 0.0 {
+            return a;
+        }
+    }
+    1.0
 }
 
 impl shader::Primitive for ViewportPrimitive {
@@ -68,8 +88,8 @@ impl shader::Primitive for ViewportPrimitive {
             bytemuck::bytes_of(&bg_uniforms),
         );
 
-        // カメラ行列の計算（ペインのバウンズのアスペクト比を使用）
-        let aspect = bounds.width / bounds.height.max(1.0);
+        // カメラ行列の計算（aspect_override があれば優先し、なければペインのバウンズの縦横比）
+        let aspect = effective_aspect(self.aspect_override, *bounds);
         let view_proj = super::camera::view_proj_matrix(&self.camera, aspect);
 
         let f = vec3_normalize(crate::math::vec3_sub(self.camera.target, self.camera.eye));
@@ -514,5 +534,43 @@ impl shader::Primitive for ViewportPrimitive {
             blur_pass.set_bind_group(0, blur_bind_group, &[]);
             blur_pass.draw(0..3, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{Point, Size};
+
+    #[test]
+    fn effective_aspect_prefers_valid_override_and_handles_invalid_values() {
+        let pane = Rectangle::new(Point::ORIGIN, Size::new(500.0, 1000.0));
+        assert!((effective_aspect(None, pane) - 0.5).abs() < 1e-6);
+        assert!((effective_aspect(Some(16.0 / 9.0), pane) - (16.0 / 9.0)).abs() < 1e-6);
+
+        // 不正な aspect_override は無視して bounds へ戻る
+        for bad in [0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!((effective_aspect(Some(bad), pane) - 0.5).abs() < 1e-6);
+        }
+
+        // 不正な bounds は 1.0 にフォールバックする
+        for bad_pane in [
+            Rectangle::new(Point::ORIGIN, Size::new(0.0, 500.0)),
+            Rectangle::new(Point::ORIGIN, Size::new(-10.0, 500.0)),
+            Rectangle::new(Point::ORIGIN, Size::new(f32::NAN, 500.0)),
+            Rectangle::new(Point::ORIGIN, Size::new(500.0, f32::NAN)),
+        ] {
+            assert!((effective_aspect(None, bad_pane) - 1.0).abs() < 1e-6);
+            assert!((effective_aspect(Some(2.0), bad_pane) - 2.0).abs() < 1e-6);
+        }
+
+        // オーバーライドの縦横比が view_proj_matrix の水平スケールに反映される
+        let cam = CameraState::default();
+        let m_pane = super::super::camera::view_proj_matrix(&cam, effective_aspect(None, pane));
+        let m_over =
+            super::super::camera::view_proj_matrix(&cam, effective_aspect(Some(2.0), pane));
+        // aspect が 0.5 から 2.0 (4 倍) になると、列優先行列の X スケール (m[0]) は 1/4 になる
+        assert!((m_pane[0] / m_over[0] - 4.0).abs() < 1e-5);
+        assert!((m_pane[5] - m_over[5]).abs() < 1e-6);
     }
 }

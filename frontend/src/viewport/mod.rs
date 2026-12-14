@@ -23,6 +23,7 @@ pub mod offscreen;
 pub mod pipeline;
 pub mod primitive;
 pub mod scene;
+pub use crate::stereo::{Eye, EyeView};
 pub(crate) use camera::*;
 pub use gpu_types::*;
 pub use pipeline::ViewportId;
@@ -151,6 +152,10 @@ pub struct ViewportProgram<'a, Message> {
     pub fit_pending: bool,
     /// 合わせる対象が、表示中の構造全体ではなく、選択された原子か（選択が空なら、全体）
     pub fit_selection: bool,
+    /// 立体視で描く目と設定（`None` のときは通常の単眼表示）
+    pub eye_view: Option<EyeView>,
+    /// 投影とフィットに使う縦横比の上書き（`None` のときはペインの縦横比）
+    pub aspect_override: Option<f32>,
     /// 視点が変わったとき（ドラッグ、ホイール、構造に合わせたとき）の通知。第3引数は、構造に合わせた結果か。
     #[allow(clippy::type_complexity)]
     pub on_camera_changed: Option<Box<dyn Fn(ViewportId, CameraState, bool) -> Message + 'a>>,
@@ -170,7 +175,7 @@ impl<'a, Message> ViewportProgram<'a, Message> {
         } else {
             fit_target_positions(self.molecule, self.active_model, self.model_atom_ranges)
         };
-        let aspect = bounds.width / bounds.height.max(1.0);
+        let aspect = effective_aspect(self.aspect_override, bounds);
         fit_camera_to_points(points, default.fov, aspect).unwrap_or(default)
     }
 
@@ -369,10 +374,24 @@ impl<'a, Message: Clone + 'static> shader::Program<Message> for ViewportProgram<
                     .collect()
             };
 
-        let camera = if self.fit_pending {
+        let center_camera = if self.fit_pending {
             self.fitted_camera(bounds)
         } else {
             effective_camera(&state.camera, state.synced.as_ref(), self.camera).clone()
+        };
+        let camera = match self.eye_view {
+            Some(eye_view) => {
+                let (left, right) = crate::stereo::eye_cameras(
+                    &center_camera,
+                    eye_view.angle_deg,
+                    eye_view.swap_eyes,
+                );
+                match eye_view.eye {
+                    Eye::Left => left,
+                    Eye::Right => right,
+                }
+            }
+            None => center_camera,
         };
 
         ViewportPrimitive {
@@ -390,6 +409,7 @@ impl<'a, Message: Clone + 'static> shader::Program<Message> for ViewportProgram<
             draw_background: true,
             ssao_strength: crate::user_settings::startup_render().ssao_strength,
             ssao_radius: crate::user_settings::startup_render().ssao_radius,
+            aspect_override: self.aspect_override,
         }
     }
 
@@ -523,5 +543,298 @@ impl<'a, Message: Clone + 'static> shader::Program<Message> for ViewportProgram<
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{Point, Size};
+    use shader::Program;
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::rc::Rc;
+    use yui_core::state::Atom;
+
+    fn test_molecule() -> Molecule {
+        Molecule {
+            atoms: vec![
+                Atom {
+                    id: 1,
+                    element: "C".to_string(),
+                    residue_name: "ALA".to_string(),
+                    residue_index: 1,
+                    chain_id: "A".to_string(),
+                    position: [-20.0, 0.0, 0.0],
+                    radius: 1.7,
+                    color: [0.5, 0.5, 0.5, 1.0],
+                },
+                Atom {
+                    id: 2,
+                    element: "C".to_string(),
+                    residue_name: "ALA".to_string(),
+                    residue_index: 1,
+                    chain_id: "A".to_string(),
+                    position: [20.0, 0.0, 0.0],
+                    radius: 1.7,
+                    color: [0.5, 0.5, 0.5, 1.0],
+                },
+            ],
+            bonds: Vec::new(),
+        }
+    }
+
+    #[derive(Default)]
+    struct TestEnv {
+        mol: Molecule,
+        ss_map: SecondaryStructureMap,
+        sizes: ViewportSizes,
+        selection: BTreeSet<u32>,
+        batches: crate::surface_render::SurfaceBatches,
+    }
+
+    impl TestEnv {
+        fn program<'a, M>(
+            &'a self,
+            camera: &'a CameraState,
+            eye_view: Option<EyeView>,
+            aspect_override: Option<f32>,
+        ) -> ViewportProgram<'a, M> {
+            ViewportProgram {
+                id: ViewportId::Primary,
+                camera,
+                molecule: &self.mol,
+                atom_group: None,
+                secondary_structure_map: &self.ss_map,
+                representations: &[],
+                resolved_interactions: &[],
+                active_model: None,
+                model_atom_ranges: &[],
+                surface_batches: &self.batches,
+                background_color: [0.0, 0.0, 0.0, 1.0],
+                sizes: &self.sizes,
+                selection: &self.selection,
+                highlight: crate::selection::HighlightStyle::Off,
+                selection_color: [1.0, 1.0, 0.0, 1.0],
+                camera_fit_token: 0,
+                fit_pending: false,
+                fit_selection: false,
+                eye_view,
+                aspect_override,
+                on_camera_changed: None,
+                on_click: None,
+                on_right_click: None,
+            }
+        }
+    }
+
+    #[test]
+    fn draw_applies_eye_view_without_mutating_central_camera() {
+        let center = CameraState {
+            eye: [2.0, 3.0, 30.0],
+            target: [1.0, -1.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov: 45.0,
+        };
+        let state = ViewportState {
+            camera: center.clone(),
+            synced: Some(center.clone()),
+            ..Default::default()
+        };
+        let env = TestEnv::default();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(640.0, 480.0));
+
+        // eye_view = None なら中心のカメラそのまま
+        let p_mono =
+            env.program::<()>(&center, None, None)
+                .draw(&state, mouse::Cursor::Unavailable, bounds);
+        assert_eq!(p_mono.camera, center);
+        assert_eq!(p_mono.aspect_override, None);
+
+        // eye_view = Some(Left/Right) で eye_cameras の結果と一致し、swap_eyes も二重適用されない
+        let (exp_l, exp_r) = crate::stereo::eye_cameras(&center, 6.0, false);
+        let p_left = env
+            .program::<()>(
+                &center,
+                Some(EyeView {
+                    eye: Eye::Left,
+                    angle_deg: 6.0,
+                    swap_eyes: false,
+                }),
+                Some(16.0 / 9.0),
+            )
+            .draw(&state, mouse::Cursor::Unavailable, bounds);
+        let p_right = env
+            .program::<()>(
+                &center,
+                Some(EyeView {
+                    eye: Eye::Right,
+                    angle_deg: 6.0,
+                    swap_eyes: false,
+                }),
+                Some(16.0 / 9.0),
+            )
+            .draw(&state, mouse::Cursor::Unavailable, bounds);
+        assert_eq!(p_left.camera, exp_l);
+        assert_eq!(p_right.camera, exp_r);
+        assert_eq!(p_left.aspect_override, Some(16.0 / 9.0));
+        assert_eq!(p_right.aspect_override, Some(16.0 / 9.0));
+        assert_eq!(state.camera, center);
+
+        // swap_eyes = true で左右が入れ替わる
+        let (exp_sl, exp_sr) = crate::stereo::eye_cameras(&center, 6.0, true);
+        assert_eq!(exp_sl, exp_r);
+        assert_eq!(exp_sr, exp_l);
+        let p_swap_l = env
+            .program::<()>(
+                &center,
+                Some(EyeView {
+                    eye: Eye::Left,
+                    angle_deg: 6.0,
+                    swap_eyes: true,
+                }),
+                None,
+            )
+            .draw(&state, mouse::Cursor::Unavailable, bounds);
+        let p_swap_r = env
+            .program::<()>(
+                &center,
+                Some(EyeView {
+                    eye: Eye::Right,
+                    angle_deg: 6.0,
+                    swap_eyes: true,
+                }),
+                None,
+            )
+            .draw(&state, mouse::Cursor::Unavailable, bounds);
+        assert_eq!(p_swap_l.camera, exp_sl);
+        assert_eq!(p_swap_r.camera, exp_sr);
+    }
+
+    #[test]
+    fn fitted_camera_uses_aspect_override() {
+        let cam = CameraState::default();
+        let env = TestEnv {
+            mol: test_molecule(),
+            ..Default::default()
+        };
+        let square_bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+
+        let c_none = env
+            .program::<()>(&cam, None, None)
+            .fitted_camera(square_bounds);
+        let c_portrait = env
+            .program::<()>(&cam, None, Some(0.5))
+            .fitted_camera(square_bounds);
+        let c_landscape = env
+            .program::<()>(&cam, None, Some(2.0))
+            .fitted_camera(square_bounds);
+        // 同じ正方形のペインでも、縦長（aspect=0.5）は横の画角が狭いためより遠くに引く
+        assert!(c_portrait.eye[2] > c_landscape.eye[2]);
+        assert_eq!(c_none, c_landscape);
+
+        // fit_pending + eye_view でも fitted_camera(aspect_override) から目のカメラを作る
+        let mut prog_fit_eye = env.program::<()>(
+            &cam,
+            Some(EyeView {
+                eye: Eye::Left,
+                angle_deg: 4.0,
+                swap_eyes: false,
+            }),
+            Some(0.5),
+        );
+        prog_fit_eye.fit_pending = true;
+        let state = ViewportState::default();
+        let prim = prog_fit_eye.draw(&state, mouse::Cursor::Unavailable, square_bounds);
+        let (exp_left, _) = crate::stereo::eye_cameras(&c_portrait, 4.0, false);
+        assert_eq!(prim.camera, exp_left);
+    }
+
+    #[test]
+    fn update_drag_and_wheel_notify_central_camera_regardless_of_eye_view() {
+        let initial = CameraState::default();
+        let env = TestEnv::default();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+
+        let run_interactions =
+            |eye_view: Option<EyeView>| -> (CameraState, Vec<(ViewportId, CameraState, bool)>) {
+                let mut app_camera = initial.clone();
+                let mut state = ViewportState {
+                    camera: initial.clone(),
+                    synced: Some(initial.clone()),
+                    ..Default::default()
+                };
+                let mut notified = Vec::new();
+
+                let mut dispatch = |event: Event, pos: Point, expect_notify: bool| {
+                    let events_log: Rc<RefCell<Vec<(ViewportId, CameraState, bool)>>> =
+                        Rc::new(RefCell::new(Vec::new()));
+                    let log_cb = Rc::clone(&events_log);
+                    let mut program = env.program(&app_camera, eye_view, Some(16.0 / 9.0));
+                    program.on_camera_changed = Some(Box::new(move |id, cam, fitted| {
+                        log_cb.borrow_mut().push((id, cam, fitted));
+                    }));
+                    let action =
+                        program.update(&mut state, &event, bounds, mouse::Cursor::Available(pos));
+                    if expect_notify {
+                        assert!(action.is_some());
+                    }
+                    drop(program);
+                    for item in events_log.borrow().iter().cloned() {
+                        app_camera = item.1.clone();
+                        notified.push(item);
+                    }
+                };
+
+                let down_pos = Point::new(100.0, 100.0);
+                let drag_pos = Point::new(140.0, 115.0);
+                dispatch(
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    down_pos,
+                    false,
+                );
+                dispatch(
+                    Event::Mouse(mouse::Event::CursorMoved { position: drag_pos }),
+                    drag_pos,
+                    true,
+                );
+                dispatch(
+                    Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+                    }),
+                    drag_pos,
+                    true,
+                );
+                dispatch(
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    drag_pos,
+                    false,
+                );
+
+                (state.camera, notified)
+            };
+
+        let (cam_mono, log_mono) = run_interactions(None);
+        let (cam_left, log_left) = run_interactions(Some(EyeView {
+            eye: Eye::Left,
+            angle_deg: 6.0,
+            swap_eyes: false,
+        }));
+        let (cam_right_swap, log_right_swap) = run_interactions(Some(EyeView {
+            eye: Eye::Right,
+            angle_deg: 6.0,
+            swap_eyes: true,
+        }));
+
+        assert_eq!(log_mono.len(), 2);
+        assert_ne!(log_mono[0].1, initial);
+        assert_ne!(log_mono[1].1, log_mono[0].1);
+        assert_eq!(cam_left, cam_mono);
+        assert_eq!(cam_right_swap, cam_mono);
+        assert_eq!(log_left, log_mono);
+        assert_eq!(log_right_swap, log_mono);
+        assert!(!log_mono[0].2);
+        assert!(!log_mono[1].2);
+        assert_eq!(log_mono[1].1, cam_mono);
     }
 }

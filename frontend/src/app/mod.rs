@@ -1549,6 +1549,8 @@ impl Yui {
             camera_fit_token: 0,
             fit_pending: false,
             fit_selection: false,
+            eye_view: None,
+            aspect_override: None,
             on_camera_changed: None,
             on_click: None,
             on_right_click: None,
@@ -1596,6 +1598,8 @@ impl Yui {
             camera_fit_token: self.camera_fit_token,
             fit_pending: self.fit_pending.contains(&id),
             fit_selection: self.fit_selection,
+            eye_view: None,
+            aspect_override: None,
             on_camera_changed: Some(Box::new(|id, camera, fitted| {
                 Message::ViewportCameraChanged { id, camera, fitted }
             })),
