@@ -180,7 +180,7 @@ Graphs of calculation results whose points can be selected in the plot and in th
 ### Phase 6m — Stereoscopic (side-by-side) output (In progress)
 For glasses-free 3D displays (checked first with Owl3D Shift) and side-by-side players.
 - **Phase 6m-i — SBS image and animation export (Implemented; the look on a real display is not checked).** File → "Export Image (PNG)..." and "Export Animation..." take a Stereo choice (Half SBS / Full SBS), the angle between the views (2° / 4° / 6°) and Swap eyes (`frontend/src/stereo.rs`; architecture §4.6).
-- **Phase 6m-ii — Live side-by-side drawing in the 3D pane (Not started).** Draw the two views in the 3D pane, full screen for the display, and keep the mouse controls.
+- **Phase 6m-ii — Live side-by-side drawing in the 3D pane (In progress; design in architecture §8.14).** Draw the two views in the 3D pane, full screen for the display, and keep the mouse controls.
 
 ### Phase 7 — QCLObot integration & canonical-MO research features (Not started)
 - Chapter 11 (`.QCLO.yaml` playbook, step playback, bidirectional tree/YAML/3D linking, `modeler.yml` DAG view).

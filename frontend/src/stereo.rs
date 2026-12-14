@@ -13,6 +13,23 @@ use yui_core::state::CameraState;
 /// 左右の収束角（度）の候補
 pub const ANGLE_PRESETS: [f32; 3] = [2.0, 4.0, 6.0];
 
+/// 立体視で描く目
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // 段階 2（architecture.md 8.14 節）でアプリ側から使う
+pub enum Eye {
+    Left,
+    Right,
+}
+
+/// 分子図（`ViewportProgram`）へ渡す片目分の立体視設定
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)] // 段階 2（architecture.md 8.14 節）でアプリ側から使う
+pub struct EyeView {
+    pub eye: Eye,
+    pub angle_deg: f32,
+    pub swap_eyes: bool,
+}
+
 /// 立体視の書き出し方式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StereoMode {
@@ -148,6 +165,32 @@ pub fn eye_cameras(
         (right, left)
     } else {
         (left, right)
+    }
+}
+
+/// ライブ立体視の各ペインで投影に使う縦横比の上書き値。
+///
+/// - `HalfSbs`: ウィンドウ全体の縦横比（`window_w / window_h`）。各半分はこの縦横比で投影し、半分の幅に縮めて描く。
+/// - `FullSbs` / `Off`: `None`（各ペイン自身の縦横比のまま）。
+/// - 幅・高さのいずれかが 0 以下、または有限でないときは `None`。
+#[allow(dead_code)] // 段階 2（architecture.md 8.14 節）でアプリ側から使う
+pub fn stereo_view_aspect(
+    mode: StereoMode,
+    window_w: f32,
+    window_h: f32,
+    pane_w: f32,
+    pane_h: f32,
+) -> Option<f32> {
+    let valid = |w: f32, h: f32| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0;
+    if !valid(window_w, window_h) || !valid(pane_w, pane_h) {
+        return None;
+    }
+    match mode {
+        StereoMode::HalfSbs => {
+            let aspect = window_w / window_h;
+            (aspect.is_finite() && aspect > 0.0).then_some(aspect)
+        }
+        StereoMode::FullSbs | StereoMode::Off => None,
     }
 }
 
@@ -405,5 +448,47 @@ mod tests {
         assert!(compose_sbs(&left_2x2, &right_2x2, 2, 2, StereoMode::Off).is_err());
         assert!(compose_sbs(&[], &[], 0, 2, StereoMode::FullSbs).is_err());
         assert!(compose_sbs(&[0; 4], &[0; 4], 1, 1, StereoMode::HalfSbs).is_err());
+    }
+
+    #[test]
+    fn test_stereo_view_aspect_modes_and_invalid_sizes() {
+        let half = stereo_view_aspect(StereoMode::HalfSbs, 1920.0, 1080.0, 960.0, 1080.0);
+        assert_eq!(half, Some(1920.0 / 1080.0));
+
+        assert_eq!(
+            stereo_view_aspect(StereoMode::FullSbs, 1920.0, 1080.0, 960.0, 1080.0),
+            None
+        );
+        assert_eq!(
+            stereo_view_aspect(StereoMode::Off, 1920.0, 1080.0, 1920.0, 1080.0),
+            None
+        );
+
+        // 不正な大きさ（0 以下・有限でない値）はすべて None
+        for bad in [
+            0.0,
+            -1.0,
+            -100.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                stereo_view_aspect(StereoMode::HalfSbs, bad, 1080.0, 960.0, 1080.0),
+                None
+            );
+            assert_eq!(
+                stereo_view_aspect(StereoMode::HalfSbs, 1920.0, bad, 960.0, 1080.0),
+                None
+            );
+            assert_eq!(
+                stereo_view_aspect(StereoMode::HalfSbs, 1920.0, 1080.0, bad, 1080.0),
+                None
+            );
+            assert_eq!(
+                stereo_view_aspect(StereoMode::HalfSbs, 1920.0, 1080.0, 960.0, bad),
+                None
+            );
+        }
     }
 }
