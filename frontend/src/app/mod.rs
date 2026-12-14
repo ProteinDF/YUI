@@ -5,6 +5,7 @@ mod movie_ops;
 mod playback_ops;
 mod pytools_ops;
 mod selection_ops;
+mod stereo_ops;
 mod trajectory_ops;
 mod update;
 mod viewport_cameras;
@@ -59,6 +60,13 @@ fn menu_location(category: MenuCategory) -> &'static str {
         MenuCategory::View => menu::location::VIEW,
         MenuCategory::Help => menu::location::HELP,
     }
+}
+
+/// ライブ Stereo View の状態（`Some` の間が Stereo View）
+#[derive(Debug, Clone)]
+pub(super) struct StereoViewState {
+    pub(super) previous_mode: iced::window::Mode,
+    pub(super) notice: Option<(String, iced::time::Instant)>,
 }
 
 pub struct Yui {
@@ -211,6 +219,10 @@ pub struct Yui {
     pub(super) current_workspace_path: Option<PathBuf>,
     /// 現在開いている・保存したワークスペースファイル名
     pub(super) current_workspace_file_name: Option<String>,
+    /// ライブ Stereo View の状態（`Some` の間は全画面で左右並び表示）
+    pub(super) stereo_view: Option<StereoViewState>,
+    /// ライブ Stereo View の設定（メモリ上のみ、入り直しても保たれる）
+    pub(super) stereo_view_options: crate::stereo::StereoViewOptions,
 }
 
 impl Default for Yui {
@@ -356,6 +368,8 @@ impl Default for Yui {
             pytools_map_cache: std::cell::RefCell::new(None),
             current_workspace_path: None,
             current_workspace_file_name: None,
+            stereo_view: None,
+            stereo_view_options: crate::stereo::StereoViewOptions::default(),
         }
     }
 }
@@ -1144,6 +1158,17 @@ impl Yui {
         if let Some(interval) = self.playback.tick_interval() {
             subs.push(iced::time::every(interval).map(|_| Message::PlaybackTick));
         }
+        // Stereo View の画面上の案内が出ている間だけ、3 秒後の消去のため 500ms ごとに確認する
+        if self
+            .stereo_view
+            .as_ref()
+            .is_some_and(|sv| sv.notice.is_some())
+        {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(500))
+                    .map(|_| Message::StereoNoticeTick),
+            );
+        }
         // ウィンドウを閉じる操作（exit_on_close_request(false) にしているので、ここで受けて確認する）
         subs.push(iced::window::close_requests().map(|_| Message::QuitRequested));
         subs.push(iced::event::listen_with(
@@ -1175,6 +1200,20 @@ impl Yui {
                         modifiers,
                         text: text.map(|t| t.to_string()),
                     }),
+                    _ => None,
+                },
+            ));
+        } else if self.stereo_view.is_some() {
+            // Stereo View の間は、Esc を終了に差し替え、角度・入れ替え・Half/Full のキーを受ける
+            subs.push(iced::event::listen_with(
+                |event, status, _window| match event {
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                        key,
+                        modifiers,
+                        ..
+                    }) if status == iced::event::Status::Ignored => {
+                        stereo_ops::stereo_view_subscription_message(&key, modifiers)
+                    }
                     _ => None,
                 },
             ));
@@ -1568,9 +1607,15 @@ impl Yui {
         primitive
     }
 
-    /// 分子図（3D Viewport）のウィジェット。2つの分子図は、視点だけが違う。
-    fn view_molecule_viewport(&self, id: viewport::ViewportId) -> Element<'_, Message> {
-        let viewport_widget = iced::widget::shader(viewport::ViewportProgram {
+    /// 分子図（3D Viewport）のウィジェット。通常の単眼表示と Stereo View の両方で共通の土台にする。
+    fn molecule_viewport_widget(
+        &self,
+        id: viewport::ViewportId,
+        eye_view: Option<crate::stereo::EyeView>,
+        aspect_override: Option<f32>,
+        interactive_clicks: bool,
+    ) -> Element<'_, Message> {
+        iced::widget::shader(viewport::ViewportProgram {
             id,
             camera: self.camera_of(id),
             molecule: &self.state.molecule,
@@ -1594,21 +1639,28 @@ impl Yui {
                 let c = crate::ui_style::palette().selection;
                 [c.r, c.g, c.b, c.a]
             },
-            on_click: Some(Box::new(Message::ViewportClicked)),
+            on_click: interactive_clicks.then(|| Box::new(Message::ViewportClicked) as _),
             camera_fit_token: self.camera_fit_token,
             fit_pending: self.fit_pending.contains(&id),
             fit_selection: self.fit_selection,
-            eye_view: None,
-            aspect_override: None,
+            eye_view,
+            aspect_override,
             on_camera_changed: Some(Box::new(|id, camera, fitted| {
                 Message::ViewportCameraChanged { id, camera, fitted }
             })),
-            on_right_click: Some(Box::new(|screen_pos, target| {
-                Message::ViewportRightClicked { screen_pos, target }
-            })),
+            on_right_click: interactive_clicks.then(|| {
+                Box::new(|screen_pos, target| Message::ViewportRightClicked { screen_pos, target })
+                    as _
+            }),
         })
         .width(Fill)
-        .height(Fill);
+        .height(Fill)
+        .into()
+    }
+
+    /// 分子図（3D Viewport）のウィジェット。2つの分子図は、視点だけが違う。
+    fn view_molecule_viewport(&self, id: viewport::ViewportId) -> Element<'_, Message> {
+        let viewport_widget = self.molecule_viewport_widget(id, None, None, true);
 
         if has_structure(&self.state) {
             container(viewport_widget).width(Fill).height(Fill).into()
@@ -1625,6 +1677,60 @@ impl Yui {
                 .height(Fill)
                 .into()
         }
+    }
+
+    /// ライブ Stereo View の全画面レイアウト（左右並びの 2 つの分子図と、左下の共通案内）。
+    fn view_stereo(&self) -> Element<'_, Message> {
+        let notice = self
+            .stereo_view
+            .as_ref()
+            .and_then(|sv| sv.notice.as_ref().map(|(s, _)| s.as_str()));
+        let (window_w, window_h) = (self.window_size.width, self.window_size.height);
+        let half = |id: viewport::ViewportId, eye: crate::stereo::Eye| -> Element<'_, Message> {
+            let (pane_w, pane_h) = self
+                .viewport_sizes
+                .get(id)
+                .unwrap_or((window_w * 0.5, window_h));
+            let aspect = crate::stereo::stereo_view_aspect(
+                self.stereo_view_options.mode,
+                window_w,
+                window_h,
+                pane_w,
+                pane_h,
+            );
+            let viewport_elem = self.molecule_viewport_widget(
+                id,
+                Some(self.stereo_view_options.eye_view(eye)),
+                aspect,
+                false,
+            );
+            if let Some(label) = notice {
+                let palette = crate::ui_style::palette();
+                let badge = container(text(label).size(12).color(palette.text))
+                    .padding([4, 10])
+                    .style(move |_theme| crate::ui_style::menu_card_style(&palette));
+                let overlay = container(badge)
+                    .width(Fill)
+                    .height(Fill)
+                    .align_left(Fill)
+                    .align_bottom(Fill)
+                    .padding(12);
+                iced::widget::stack![viewport_elem, overlay]
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+            } else {
+                container(viewport_elem).width(Fill).height(Fill).into()
+            }
+        };
+
+        iced::widget::row![
+            half(viewport::ViewportId::Primary, crate::stereo::Eye::Left),
+            half(viewport::ViewportId::Secondary, crate::stereo::Eye::Right),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
     }
 
     /// 分子図の下端の、再生の操作のバー（フレームが 2 つ以上あるときだけ）
@@ -1788,6 +1894,9 @@ impl Yui {
     pub fn view(&self) -> Element<'_, Message> {
         // スタイル関数が今のテーマのパレットを参照できるようにする
         crate::ui_style::set_theme(self.theme);
+        if self.stereo_view.is_some() {
+            return self.view_stereo();
+        }
         let grid = PaneGrid::new(&self.panes, |_pane, kind, _is_maximized| {
             let default_state = PaneViewState::new(vec![ViewId::Viewport], 0);
             let pane_state = self.pane_views.get(kind).unwrap_or(&default_state);

@@ -84,6 +84,8 @@ pub enum MenuAction {
     ViewToggleEditorSplit,
     /// 2つの分子図の視点の連動のオン・オフ
     ViewToggleCameraLink,
+    /// メガネなし 3D ディスプレイ向けの左右並び全画面表示（Stereo View）の切り替え
+    ViewStereoView,
     /// 散布図のタブを、下のパネルで開く（開いていれば選ぶ）
     ViewOpenPlot(crate::pane_view::PlotKind),
     /// UI のテーマ（暗い / 明るい）を選ぶ。利用者ごとの設定に保存する
@@ -497,8 +499,14 @@ pub const CONTROL_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Space", "Play / pause"),
             ("Left / Right arrow", "Previous / next frame"),
-            ("Esc", "Clear the selection"),
+            ("Esc", "Clear the selection (or exit Stereo View)"),
             ("Ctrl+S (Cmd+S on macOS)", "Save the open text file"),
+            (
+                "[ / ] (Stereo View)",
+                "Decrease / increase stereo angle (2° / 4° / 6°)",
+            ),
+            ("x (Stereo View)", "Swap left and right eyes"),
+            ("m (Stereo View)", "Switch Half SBS / Full SBS"),
         ],
     ),
     (

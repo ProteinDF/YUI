@@ -15,7 +15,6 @@ pub const ANGLE_PRESETS: [f32; 3] = [2.0, 4.0, 6.0];
 
 /// 立体視で描く目
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // 段階 2（architecture.md 8.14 節）でアプリ側から使う
 pub enum Eye {
     Left,
     Right,
@@ -23,7 +22,6 @@ pub enum Eye {
 
 /// 分子図（`ViewportProgram`）へ渡す片目分の立体視設定
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)] // 段階 2（architecture.md 8.14 節）でアプリ側から使う
 pub struct EyeView {
     pub eye: Eye,
     pub angle_deg: f32,
@@ -173,7 +171,6 @@ pub fn eye_cameras(
 /// - `HalfSbs`: ウィンドウ全体の縦横比（`window_w / window_h`）。各半分はこの縦横比で投影し、半分の幅に縮めて描く。
 /// - `FullSbs` / `Off`: `None`（各ペイン自身の縦横比のまま）。
 /// - 幅・高さのいずれかが 0 以下、または有限でないときは `None`。
-#[allow(dead_code)] // 段階 2（architecture.md 8.14 節）でアプリ側から使う
 pub fn stereo_view_aspect(
     mode: StereoMode,
     window_w: f32,
@@ -191,6 +188,106 @@ pub fn stereo_view_aspect(
             (aspect.is_finite() && aspect > 0.0).then_some(aspect)
         }
         StereoMode::FullSbs | StereoMode::Off => None,
+    }
+}
+
+/// ライブ Stereo View の画面上の通知を表示する時間（3 秒）
+pub const STEREO_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// ライブ Stereo View の設定（メモリ上のみ、既定 Half SBS / 4° / Normal）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StereoViewOptions {
+    /// `HalfSbs` または `FullSbs` のみ
+    pub mode: StereoMode,
+    /// 左右の視点の間の角度（度）
+    pub angle_deg: f32,
+    /// 左右を入れ替える
+    pub swap_eyes: bool,
+}
+
+impl Default for StereoViewOptions {
+    fn default() -> Self {
+        Self {
+            mode: StereoMode::HalfSbs,
+            angle_deg: 4.0,
+            swap_eyes: false,
+        }
+    }
+}
+
+impl StereoViewOptions {
+    /// 角度を `ANGLE_PRESETS` の範囲で 1 段階ずつ変える（端で止まる）
+    pub fn step_angle(&mut self, delta: isize) {
+        let cur = ANGLE_PRESETS
+            .iter()
+            .position(|&a| a == self.angle_deg)
+            .unwrap_or(1);
+        let next = cur
+            .saturating_add_signed(delta)
+            .min(ANGLE_PRESETS.len() - 1);
+        self.angle_deg = ANGLE_PRESETS[next];
+    }
+
+    /// Swap eyes を切り替える
+    pub fn toggle_swap_eyes(&mut self) {
+        self.swap_eyes = !self.swap_eyes;
+    }
+
+    /// Half SBS と Full SBS を切り替える
+    pub fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            StereoMode::HalfSbs => StereoMode::FullSbs,
+            StereoMode::FullSbs | StereoMode::Off => StereoMode::HalfSbs,
+        };
+    }
+
+    /// 画面左下に一時表示する 1 行の案内文字列
+    pub fn notice_text(&self) -> String {
+        let swap = if self.swap_eyes { "Swapped" } else { "Normal" };
+        format!(
+            "{}  {:.0}°  {}   Esc: exit  [ ]: angle  x: swap  m: mode",
+            self.mode.label(),
+            self.angle_deg,
+            swap
+        )
+    }
+
+    /// 指定した目の `EyeView` を返す
+    pub fn eye_view(&self, eye: Eye) -> EyeView {
+        EyeView {
+            eye,
+            angle_deg: self.angle_deg,
+            swap_eyes: self.swap_eyes,
+        }
+    }
+}
+
+/// Stereo View 中のキーボード操作
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StereoViewKey {
+    Exit,
+    AngleDecrease,
+    AngleIncrease,
+    SwapEyes,
+    ToggleMode,
+}
+
+/// Stereo View 中のキー入力を対応する操作へ変換する（修飾キーが押されていないときだけ）
+pub fn stereo_view_key_action(
+    key: &iced::keyboard::Key,
+    modifiers: iced::keyboard::Modifiers,
+) -> Option<StereoViewKey> {
+    use iced::keyboard::{Key, key::Named};
+    if !modifiers.is_empty() {
+        return None;
+    }
+    match key.as_ref() {
+        Key::Named(Named::Escape) => Some(StereoViewKey::Exit),
+        Key::Character("[") => Some(StereoViewKey::AngleDecrease),
+        Key::Character("]") => Some(StereoViewKey::AngleIncrease),
+        Key::Character("x") => Some(StereoViewKey::SwapEyes),
+        Key::Character("m") => Some(StereoViewKey::ToggleMode),
+        _ => None,
     }
 }
 
@@ -487,6 +584,103 @@ mod tests {
             );
             assert_eq!(
                 stereo_view_aspect(StereoMode::HalfSbs, 1920.0, 1080.0, 960.0, bad),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn test_stereo_view_options_angle_swap_mode_and_notice() {
+        let mut opts = StereoViewOptions::default();
+        assert_eq!(opts.mode, StereoMode::HalfSbs);
+        assert_eq!(opts.angle_deg, 4.0);
+        assert!(!opts.swap_eyes);
+        assert_eq!(
+            opts.notice_text(),
+            "Half SBS  4°  Normal   Esc: exit  [ ]: angle  x: swap  m: mode"
+        );
+
+        // 角度: 4 -> 2 -> 2 (下端で止まる) -> 4 -> 6 -> 6 (上端で止まる)
+        opts.step_angle(-1);
+        assert_eq!(opts.angle_deg, 2.0);
+        opts.step_angle(-1);
+        assert_eq!(opts.angle_deg, 2.0);
+        opts.step_angle(1);
+        assert_eq!(opts.angle_deg, 4.0);
+        opts.step_angle(1);
+        assert_eq!(opts.angle_deg, 6.0);
+        opts.step_angle(1);
+        assert_eq!(opts.angle_deg, 6.0);
+
+        opts.toggle_swap_eyes();
+        assert!(opts.swap_eyes);
+        opts.toggle_mode();
+        assert_eq!(opts.mode, StereoMode::FullSbs);
+        assert_eq!(
+            opts.notice_text(),
+            "Full SBS  6°  Swapped   Esc: exit  [ ]: angle  x: swap  m: mode"
+        );
+
+        opts.toggle_mode();
+        assert_eq!(opts.mode, StereoMode::HalfSbs);
+        opts.toggle_swap_eyes();
+        assert!(!opts.swap_eyes);
+    }
+
+    #[test]
+    fn test_stereo_view_key_action_mapping_and_modifiers() {
+        use iced::keyboard::{Key, Modifiers, key::Named};
+
+        let none = Modifiers::empty();
+        assert_eq!(
+            stereo_view_key_action(&Key::Named(Named::Escape), none),
+            Some(StereoViewKey::Exit)
+        );
+        assert_eq!(
+            stereo_view_key_action(&Key::Character("[".into()), none),
+            Some(StereoViewKey::AngleDecrease)
+        );
+        assert_eq!(
+            stereo_view_key_action(&Key::Character("]".into()), none),
+            Some(StereoViewKey::AngleIncrease)
+        );
+        assert_eq!(
+            stereo_view_key_action(&Key::Character("x".into()), none),
+            Some(StereoViewKey::SwapEyes)
+        );
+        assert_eq!(
+            stereo_view_key_action(&Key::Character("m".into()), none),
+            Some(StereoViewKey::ToggleMode)
+        );
+        assert_eq!(
+            stereo_view_key_action(&Key::Character("a".into()), none),
+            None
+        );
+        assert_eq!(
+            stereo_view_key_action(&Key::Named(Named::Space), none),
+            None
+        );
+
+        // 修飾キーが押されているときはすべて無視する
+        for mods in [Modifiers::CTRL, Modifiers::SHIFT, Modifiers::ALT] {
+            assert_eq!(
+                stereo_view_key_action(&Key::Named(Named::Escape), mods),
+                None
+            );
+            assert_eq!(
+                stereo_view_key_action(&Key::Character("x".into()), mods),
+                None
+            );
+            assert_eq!(
+                stereo_view_key_action(&Key::Character("m".into()), mods),
+                None
+            );
+            assert_eq!(
+                stereo_view_key_action(&Key::Character("[".into()), mods),
+                None
+            );
+            assert_eq!(
+                stereo_view_key_action(&Key::Character("]".into()), mods),
                 None
             );
         }

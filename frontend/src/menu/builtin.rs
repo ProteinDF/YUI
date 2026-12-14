@@ -100,7 +100,7 @@ fn menu(action: MenuAction) -> impl Fn() -> Message {
 /// | `file.open_trajectory` `file.close_trajectory` | なし | `MenuAction::FileOpenTrajectory` / `FileCloseTrajectory` |
 /// | `file.open_plot` | なし | `MenuAction::FileOpenPlot` |
 /// | `file.open_cube` `file.close_cube` | なし | `MenuAction::FileOpenCube` / `FileCloseCube` |
-/// | `view.reset_camera` `view.toggle_editor_split` `view.toggle_camera_link` | なし | `MenuAction::ViewResetCamera` など |
+/// | `view.reset_camera` `view.toggle_editor_split` `view.toggle_camera_link` `view.stereo_view` | なし | `MenuAction::ViewResetCamera` など |
 /// | `view.set_background_color` | `color: [f32; 4]` | `MenuAction::ViewSetBackgroundColor` |
 /// | `view.set_theme` | `theme: "dark" \| "light"` | `MenuAction::ViewSetTheme` |
 /// | `view.set_selection_highlight` | `style: "glow" \| "halo" \| "off"` | `MenuAction::ViewSetSelectionHighlight` |
@@ -146,6 +146,7 @@ pub fn register_menu_commands(reg: &mut CommandRegistry) {
             MenuAction::ViewToggleEditorSplit,
         ),
         ("view.toggle_camera_link", MenuAction::ViewToggleCameraLink),
+        ("view.stereo_view", MenuAction::ViewStereoView),
         ("help.about", MenuAction::HelpAbout),
         ("help.controls", MenuAction::HelpControls),
     ] {
@@ -689,7 +690,7 @@ fn register_view_menu(menus: &mut MenuRegistry) {
                 .checked(on),
             )
         };
-        vec![
+        let mut items = vec![
             MenuItem::Separator,
             pane("Explorer / Playbook (Left)", PaneKind::Left, ctx.show_left),
             pane("Inspector (Right)", PaneKind::Right, ctx.show_right),
@@ -708,17 +709,18 @@ fn register_view_menu(menus: &mut MenuRegistry) {
                 "view.toggle_camera_link",
                 ctx.camera_link,
             ),
-            MenuItem::Separator,
-        ]
-        .into_iter()
-        .chain(crate::pane_view::PlotKind::ALL.map(|kind| {
+        ];
+        #[cfg(not(target_arch = "wasm32"))]
+        items.push(dropdown_item("Stereo View (SBS)", "view.stereo_view"));
+        items.push(MenuItem::Separator);
+        items.extend(crate::pane_view::PlotKind::ALL.map(|kind| {
             MenuItem::Command(CommandItem::new(
                 kind.label(),
                 CommandInvocation::new("view.open_plot", json!({ "kind": kind.as_str() })),
                 ItemStyle::DROPDOWN,
             ))
-        }))
-        .collect()
+        }));
+        items
     });
 }
 
@@ -1192,51 +1194,50 @@ mod tests {
             camera_link: false,
             ..all_shown()
         };
-        assert_eq!(
-            describe(&menus.build(location::VIEW, &ctx)),
-            vec![
-                "Reset Camera",
-                "---",
-                "# Background Color:",
-                "  Dark (Default)",
-                "  Black",
-                "  White",
-                "  Light Gray",
-                "---",
-                "# Theme:",
-                "✓   Dark",
-                "    Light",
-                "---",
-                "# Selection Highlight:",
-                "✓   Glow",
-                "    Halo",
-                "    Off",
-                "Clear Selection [disabled]",
-                "Save Selection as Named Selection [disabled]",
-                "---",
-                "# Playback:",
-                "Play [disabled]",
-                "Previous Frame [disabled]",
-                "Next Frame [disabled]",
-                "Loop: Repeat [disabled]",
-                "---",
-                "# Camera:",
-                "Zoom to Selection [disabled]",
-                "  Spin",
-                "  Rock",
-                "Spin Speed: 0 deg/s",
-                "Play Motion...",
-                "---",
-                "✓ Explorer / Playbook (Left)",
-                "  Inspector (Right)",
-                "✓ Bottom Panels (Terminal / Logs)",
-                "✓ Split Editor Right",
-                "  Link Viewport Cameras",
-                "---",
-                "Plot: Atom Positions",
-                "Ramachandran Plot",
-            ]
-        );
+        let mut expected = vec![
+            "Reset Camera",
+            "---",
+            "# Background Color:",
+            "  Dark (Default)",
+            "  Black",
+            "  White",
+            "  Light Gray",
+            "---",
+            "# Theme:",
+            "✓   Dark",
+            "    Light",
+            "---",
+            "# Selection Highlight:",
+            "✓   Glow",
+            "    Halo",
+            "    Off",
+            "Clear Selection [disabled]",
+            "Save Selection as Named Selection [disabled]",
+            "---",
+            "# Playback:",
+            "Play [disabled]",
+            "Previous Frame [disabled]",
+            "Next Frame [disabled]",
+            "Loop: Repeat [disabled]",
+            "---",
+            "# Camera:",
+            "Zoom to Selection [disabled]",
+            "  Spin",
+            "  Rock",
+            "Spin Speed: 0 deg/s",
+            "Play Motion...",
+            "---",
+            "✓ Explorer / Playbook (Left)",
+            "  Inspector (Right)",
+            "✓ Bottom Panels (Terminal / Logs)",
+            "✓ Split Editor Right",
+            "  Link Viewport Cameras",
+        ];
+        if cfg!(not(target_arch = "wasm32")) {
+            expected.push("Stereo View (SBS)");
+        }
+        expected.extend(["---", "Plot: Atom Positions", "Ramachandran Plot"]);
+        assert_eq!(describe(&menus.build(location::VIEW, &ctx)), expected);
     }
 
     #[test]
@@ -1411,6 +1412,11 @@ mod tests {
             ),
             ("Split Editor Right", m("ViewToggleEditorSplit")),
             ("Link Viewport Cameras", m("ViewToggleCameraLink")),
+        ]);
+        if cfg!(not(target_arch = "wasm32")) {
+            expected.push(("Stereo View (SBS)", m("ViewStereoView")));
+        }
+        expected.extend([
             ("Plot: Atom Positions", m("ViewOpenPlot(AtomPositions)")),
             ("Ramachandran Plot", m("ViewOpenPlot(Ramachandran)")),
             ("Mouse & Keyboard...", m("HelpControls")),

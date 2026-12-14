@@ -23,8 +23,11 @@ fn other(id: ViewportId) -> ViewportId {
 }
 
 impl Yui {
-    /// 分子図の視点（2つ目をまだ表示していなければ、1つ目と同じ）
+    /// 分子図の視点（Stereo View の間は、どちらにも中心の視点を返す。通常時で2つ目をまだ表示していなければ、1つ目と同じ）
     pub(super) fn camera_of(&self, id: ViewportId) -> &CameraState {
+        if self.stereo_view.is_some() {
+            return &self.state.camera;
+        }
         match id {
             ViewportId::Primary => &self.state.camera,
             ViewportId::Secondary => self.secondary_camera.as_ref().unwrap_or(&self.state.camera),
@@ -40,14 +43,35 @@ impl Yui {
 
     /// 分子図から、視点が変わったと知らせが届いたとき。
     ///
-    /// - `fitted`（構造に合わせた結果）なら、その分子図の「合わせ待ち」を終える。連動では伝えない（縦横比が違うため、各自で合わせる）。
-    /// - 操作による変更で、連動がオンなら、もう一方の視点も同じにする。
+    /// - Stereo View の間は、`id` や `camera_link` にかかわらず中心の視点（`AppState.camera`）だけを更新し、
+    ///   `secondary_camera` は変えない（`fitted` の `fit_pending` 解除だけは `id` ごとに行う）。
+    /// - 通常時は、`fitted` ならその分子図の「合わせ待ち」を終え、操作による変更で連動がオンならもう一方も揃える。
     pub(super) fn handle_camera_changed(
         &mut self,
         id: ViewportId,
         camera: CameraState,
         fitted: bool,
     ) {
+        if self.stereo_view.is_some() {
+            if fitted {
+                self.fit_pending.remove(&id);
+                if self.fit_pending.is_empty() {
+                    self.fit_selection = false;
+                }
+                let from = self.state.camera.clone();
+                if self.animate_fit.remove(&id) && from != camera {
+                    self.start_camera_animation(
+                        ViewportId::Primary,
+                        CameraAnimation::move_between(from, camera),
+                    );
+                    return;
+                }
+            } else {
+                self.stop_camera_animation(ViewportId::Primary);
+            }
+            self.state.camera = camera;
+            return;
+        }
         if fitted {
             self.fit_pending.remove(&id);
             if self.fit_pending.is_empty() {
