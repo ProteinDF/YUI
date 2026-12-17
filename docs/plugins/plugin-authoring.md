@@ -61,7 +61,7 @@ plugins:
   enabled: [hello-yui]
 ```
 
-Changes apply the next time YUI starts.
+Changes apply the next time YUI starts. This includes enabling or disabling a plugin in View → Plugins...: restart YUI afterwards, or the plugin's menu items do not appear.
 
 ## The app object
 
