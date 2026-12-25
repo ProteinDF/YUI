@@ -13,7 +13,7 @@ A YUI plugin adds commands and menu items to the native desktop app. A plugin is
 YUI starts each enabled plugin as its own process and talks to it over the standard input and output of that process. A plugin that crashes or hangs cannot stop YUI.
 
 - A plugin with an `__init__.py` and no `command` in its `plugin.yaml` is a Python package. YUI runs it with a runner that it ships, using the Python named by `plugins.python` in `settings.yaml` (a path or a command name), or `python3` on the `PATH` (`python` on Windows) when that is not set. Python 3.8 or later is needed.
-- Nothing else has to be installed: the runner has its own small msgpack, and it uses the `msgpack` package when that is installed. Packages installed in the chosen Python (for example `numpy`) can be imported by the plugin.
+- Nothing else has to be installed: the runner speaks JSON with the standard library only. Packages installed in the chosen Python (for example `numpy`) can be imported by the plugin.
 - What the plugin prints, and anything else it writes to the standard output or the standard error, goes to `plugin.log`.
 - A plugin with a `command` in its `plugin.yaml` is run as it is, so it can be written in any language. The protocol it must speak is described in [plugin-protocol.md](plugin-protocol.md).
 
@@ -42,7 +42,7 @@ Each plugin is one folder under the plugins folder of your configuration folder:
 |-----|----------|---------|
 | `name` | yes | Must equal the folder name. Letters, digits, `_` and `-`; starts with a letter; at most 64 characters. Also the plugin's namespace. |
 | `version` | yes | A version string, for example `0.1.0`. |
-| `api_version` | yes | An integer. Must equal the API version of the app (currently `1`). |
+| `api_version` | yes | The lowest version of the plugin API that the plugin needs, as `major.minor` (`1` means `1.0`; write a minor number in quotes, as in `"1.2"`). The app must offer the same major number and at least that minor number (currently `1.0`). |
 | `description` | no | One line shown in the plugin list. |
 | `author` | no | Shown in the plugin list. |
 | `command` | no | The program and its arguments, as a list (no shell). Leave it out for a Python package. |
@@ -126,15 +126,15 @@ Every load and every failure is written to `plugin.log` in the plugins folder. T
 
 - A wrong `plugin.yaml`, or an unsupported `api_version`, means the plugin is not loaded.
 - An exception in `register` means the plugin is not loaded. Nothing it added is kept.
-- An exception in a command disables the plugin for the rest of the session: its menu items disappear and its commands refuse to run.
-- If the plugin process cannot start (for example, Python is not found; set `plugins.python`) or ends before it registers, the plugin is not loaded, and the last line it wrote to the standard error is the reason.
-- `register` must finish within five seconds at startup; otherwise the plugin fails.
+- An exception in a command fails only that command: the reason is shown in the status bar and written to `plugin.log`, and the plugin keeps running. If the plugin process ends or cannot be reached, the plugin is disabled for the rest of the session: its menu items disappear and its commands refuse to run.
+- If the plugin process cannot start (for example, Python is not found; set `plugins.python`) or ends before it answers the start-up request, the plugin is not loaded, and the last line it wrote to the standard error is the reason.
+- `register` must finish, and the plugin must answer YUI's first request, within five seconds at startup; otherwise the plugin fails.
 - A command has no time limit. A command that never returns keeps that plugin busy until YUI quits; other plugins are not affected.
 - YUI stops every plugin process when it quits.
 
 ## api_version
 
-`api_version` is the version of the plugin API. It changes only when a change breaks existing plugins, for example when a function is removed or changes its meaning. Adding a method, an argument with a default value, or a new key in `ctx` does not change `api_version`. A plugin written for `api_version` 1 keeps working while the app supports 1.
+`api_version` is the lowest version of the plugin API that the plugin needs, written `major.minor`. Put it in quotes when it has a minor number (`"1.10"`): YAML reads an unquoted `1.10` as the number `1.1`, so YUI refuses it. The major number changes only when a change breaks existing plugins, for example when a method is removed or changes its meaning; the minor number grows when methods or keys are added. A plugin that needs `M.m` runs with an app that offers `M.m'` where `m <= m'`, and is not started otherwise (the reason names both versions). The first released API is `1.0`. The API is described in [openrpc.json](openrpc.json).
 
 ## Example
 

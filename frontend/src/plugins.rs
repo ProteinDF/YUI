@@ -11,18 +11,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::plugin_process::child::{ChildPlugin, CommandOutcome, EventError};
+#[cfg(test)]
+use crate::plugin_process::child::CommandError;
+use crate::plugin_process::child::{ChildPlugin, CommandOutcome, InitializeError};
 use crate::plugin_process::oneshot::{self, OneshotPlugin};
-use crate::plugin_process::protocol::{self, Message};
+use crate::plugin_process::protocol::{
+    self, ApiInfo, ApiVersion, InitializeParams, InitializeResult, PluginInfo,
+};
 use crate::plugin_process::{convert, python};
 
-/// このアプリが対応するプラグイン API の版（架空の版ではなく、`plugin.yaml` の `api_version` と比べる）
-pub const API_VERSION: u64 = 1;
+/// このアプリが答えるプラグイン API の版（`major.minor`）。プラグインが必要とする最低の版
+/// （`plugin.yaml` の `api_version`、`initialize` の `apiVersion`）が、これで満たされなければならない。
+pub const API_VERSION: ApiVersion = ApiVersion::new(1, 0);
 /// プラグインのログ（読み込みの結果、`app.log`、標準エラー、失敗）
 pub const LOG_FILE: &str = "plugin.log";
-/// 起動から `register` が届くまでに待つ時間。過ぎたら、そのプラグインを失敗にする。
+/// 起動から `initialize` の答えが届くまでに待つ時間。過ぎたら、そのプラグインを失敗にする。
 const LOAD_WAIT: Duration = Duration::from_secs(5);
 /// プラグインを止めるとき、標準入力を閉じてから、終わるのを待つ時間
 const STOP_GRACE: Duration = Duration::from_millis(500);
@@ -35,7 +40,7 @@ static ONESHOT: Mutex<BTreeMap<String, Arc<OneshotPlugin>>> = Mutex::new(BTreeMa
 /// プラグインの動かし方（architecture.md §6.4）。`plugin.yaml` の `mode`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PluginMode {
-    /// 長く動く 1 つのプロセス。`register` でコマンドとメニュー項目を宣言する
+    /// 長く動く 1 つのプロセス。`initialize` の答えでコマンドとメニュー項目を宣言する
     #[default]
     Resident,
     /// コマンドを呼ぶたびに、入出力のファイルを渡してプロセスを起動する
@@ -47,7 +52,8 @@ pub enum PluginMode {
 pub struct Manifest {
     pub name: String,
     pub version: String,
-    pub api_version: u64,
+    /// プラグインが必要とする、API の最低の版
+    pub api_version: ApiVersion,
     // 表示は段階 6k-iv（プラグインの一覧）で使う
     pub description: String,
     pub author: String,
@@ -86,7 +92,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// `plugin.yaml` を検査する。`name` はフォルダーの名前と同じでなければならず、
-/// `api_version` はこのアプリの版と同じでなければならない。
+/// `api_version`（必要とする API の最低の版）はこのアプリの API の版で満たされなければならない。
 pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
     let value: serde_yaml::Value =
         serde_yaml::from_str(text).map_err(|e| format!("invalid plugin.yaml ({e})"))?;
@@ -105,11 +111,8 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
         ));
     }
     let version = string("version").ok_or_else(|| "plugin.yaml needs a 'version'".to_string())?;
-    let api_version = map
-        .get("api_version")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| "plugin.yaml needs an integer 'api_version'".to_string())?;
-    if api_version != API_VERSION {
+    let api_version = parse_api_version(map.get("api_version"))?;
+    if !api_version.is_met_by(API_VERSION) {
         return Err(format!(
             "api_version {api_version} is not supported (this app supports {API_VERSION})"
         ));
@@ -155,7 +158,7 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
     };
     if mode == PluginMode::Resident && (!commands.is_empty() || !menu_items.is_empty()) {
         return Err(
-            "plugin.yaml 'menu_items' and 'commands' are only for mode: oneshot (a resident plugin declares them in register)"
+            "plugin.yaml 'menu_items' and 'commands' are only for mode: oneshot (a resident plugin declares them in its answer to initialize)"
                 .into(),
         );
     }
@@ -170,6 +173,27 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
         menu_items,
         commands,
     })
+}
+
+/// `api_version` を読む。`1`（`1.0` の意味）か、引用符つきの `"1.2"`。引用符のない `1.10` は、YAML では数の `1.1` に
+/// なって版が変わるので、小数は受けない。
+fn parse_api_version(value: Option<&serde_yaml::Value>) -> Result<ApiVersion, String> {
+    let needs =
+        || "plugin.yaml needs an 'api_version' (major.minor, for example 1 or \"1.2\")".to_string();
+    match value.ok_or_else(needs)? {
+        serde_yaml::Value::Number(n) => {
+            if n.is_f64() {
+                return Err(
+                    "plugin.yaml 'api_version' must be in quotes when it has a minor number (for example \"1.10\"), because YAML reads 1.10 as the number 1.1"
+                        .into(),
+                );
+            }
+            ApiVersion::parse(&n.to_string())
+        }
+        serde_yaml::Value::String(text) => ApiVersion::parse(text),
+        _ => Err(needs()),
+    }
+    .map_err(|reason| format!("plugin.yaml 'api_version' is wrong: {reason}"))
 }
 
 /// `menu_items` の 1 項目を読む（`location`、`order`、`label`、`command` が要り、`args` は省ける）
@@ -289,15 +313,16 @@ fn load_one(
     } else {
         manifest.command.clone()
     };
-    let plugin = ChildPlugin::spawn(&manifest.name, &argv, &folder, log).map_err(|e| {
+    let api = Arc::new(crate::plugin_api::PluginApi::new(&manifest.name));
+    let plugin = ChildPlugin::spawn(&manifest.name, &argv, &folder, log, api).map_err(|e| {
         if uses_runner {
             format!("{e}; set 'plugins.python' in settings.yaml to the Python to use")
         } else {
             e
         }
     })?;
-    // 登録に失敗したら、`plugin` はここで捨てられ、プロセスは止まる
-    let contribution = wait_for_registration(&plugin, &manifest)?;
+    // 初期化に失敗したら、`plugin` はここで捨てられ、プロセスは止まる
+    let contribution = initialize_plugin(&plugin, &manifest)?;
     if let Ok(mut running) = RUNNING.lock() {
         running.insert(manifest.name.clone(), Arc::new(plugin));
     }
@@ -350,7 +375,7 @@ fn load_oneshot(
             order: item.order,
             label: item.label.clone(),
             command: item.command.clone(),
-            args: convert::from_json(&item.args),
+            args: item.args.clone(),
         })
         .collect();
     let contribution =
@@ -371,66 +396,74 @@ pub fn is_oneshot(name: &str) -> bool {
         .is_ok_and(|oneshots| oneshots.contains_key(name))
 }
 
-/// `hello` と `register` を待ち、検査する。プロセスが先に終わったときは、標準エラーの最後の行を理由にする。
-fn wait_for_registration(
+/// `initialize` を送って答えを検査し、通知 `initialized` を送る。プロセスが先に終わったときは、
+/// 標準エラーの最後の行を理由にする。
+fn initialize_plugin(
     plugin: &ChildPlugin,
     manifest: &Manifest,
 ) -> Result<crate::plugin_menu::Contribution, String> {
-    let deadline = Instant::now() + LOAD_WAIT;
-    let mut said_hello = false;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match plugin.recv_event(left) {
-            Ok(Message::Hello {
-                name, api_version, ..
-            }) => {
-                if name != manifest.name {
-                    return Err(format!(
-                        "the plugin says its name is '{name}', not '{}'",
-                        manifest.name
-                    ));
-                }
-                if api_version != API_VERSION {
-                    return Err(format!(
-                        "api_version {api_version} is not supported (this app supports {API_VERSION})"
-                    ));
-                }
-                said_hello = true;
-            }
-            Ok(Message::Register {
-                commands,
-                menu_items,
-            }) => {
-                if !said_hello {
-                    return Err("the plugin registered before it said hello".into());
-                }
-                return crate::plugin_menu::contribution_from_register(
-                    &manifest.name,
-                    commands,
-                    menu_items,
-                );
-            }
-            Ok(_) => {}
-            Err(EventError::Timeout) => {
-                return Err(format!(
-                    "did not register within {} seconds",
-                    LOAD_WAIT.as_secs()
-                ));
-            }
-            Err(EventError::Closed) => return Err(exit_reason(plugin)),
-        }
-    }
+    let params = InitializeParams {
+        protocol_version: protocol::PROTOCOL_VERSION,
+        app: protocol::AppInfo {
+            name: "YUI".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        },
+        api: ApiInfo {
+            version: API_VERSION,
+            methods: crate::plugin_api::method_names(),
+        },
+        plugin: PluginInfo {
+            name: manifest.name.clone(),
+        },
+    };
+    let result = plugin.initialize(&params, LOAD_WAIT).map_err(|e| match e {
+        InitializeError::Timeout => format!(
+            "did not answer initialize within {} seconds",
+            LOAD_WAIT.as_secs()
+        ),
+        InitializeError::Exited => exit_reason(plugin),
+        InitializeError::Failed(reason) => reason,
+    })?;
+    let contribution = check_initialize_result(manifest, result)?;
+    plugin
+        .notify("initialized", serde_json::json!({}))
+        .map_err(|e| format!("cannot send initialized ({e})"))?;
+    Ok(contribution)
 }
 
-/// 登録の前にプロセスが終わったときの理由。ランナーは、失敗を `register failed: ...` の行で知らせる。
+/// `initialize` の答え（名前、必要な API の版、能力）を検査する
+fn check_initialize_result(
+    manifest: &Manifest,
+    result: InitializeResult,
+) -> Result<crate::plugin_menu::Contribution, String> {
+    if result.name != manifest.name {
+        return Err(format!(
+            "the plugin says its name is '{}', not '{}'",
+            result.name, manifest.name
+        ));
+    }
+    if !result.api_version.is_met_by(API_VERSION) {
+        return Err(format!(
+            "the plugin needs API {}, but this app has {API_VERSION}",
+            result.api_version
+        ));
+    }
+    crate::plugin_menu::contribution_from_register(
+        &manifest.name,
+        result.capabilities.commands,
+        result.capabilities.menu_items,
+    )
+}
+
+/// `initialize` の答えの前にプロセスが終わったときの理由。ランナーは、失敗を `register failed: ...` の行で知らせる。
 fn exit_reason(plugin: &ChildPlugin) -> String {
     let tail = plugin.stderr_tail(Duration::from_millis(500));
     match tail.last() {
         Some(line) => match line.strip_prefix("register failed: ") {
             Some(reason) => reason.to_string(),
-            None => format!("the plugin process ended before it registered ({line})"),
+            None => format!("the plugin process ended before it initialized ({line})"),
         },
-        None => "the plugin process ended before it registered".into(),
+        None => "the plugin process ended before it initialized".into(),
     }
 }
 
@@ -442,15 +475,15 @@ pub fn invoke(
     payload: &serde_json::Value,
 ) -> Result<Receiver<CommandOutcome>, String> {
     let null = serde_json::Value::Null;
-    let target = convert::from_json(payload.get("target").unwrap_or(&null));
-    let args = convert::from_json(payload.get("args").unwrap_or(&null));
+    let target = payload.get("target").unwrap_or(&null);
+    let args = payload.get("args").unwrap_or(&null);
     let running = RUNNING
         .lock()
         .map_err(|_| "the plugin list is unusable".to_string())?
         .get(plugin)
         .cloned();
     if let Some(child) = running {
-        return Ok(child.invoke(id, target, args));
+        return Ok(child.invoke(id, target.clone(), args.clone()));
     }
     let oneshot = ONESHOT
         .lock()
@@ -458,7 +491,7 @@ pub fn invoke(
         .get(plugin)
         .cloned();
     match oneshot {
-        Some(plugin) => Ok(plugin.call(id, target, args)),
+        Some(plugin) => Ok(plugin.call(id, convert::from_json(target), convert::from_json(args))),
         None => Err(format!("plugin {plugin} is not running")),
     }
 }
@@ -522,7 +555,7 @@ mod tests {
         let m = parse_manifest(GOOD, "sample").expect("valid");
         assert_eq!(m.name, "sample");
         assert_eq!(m.version, "0.1.0");
-        assert_eq!(m.api_version, 1);
+        assert_eq!(m.api_version, ApiVersion::new(1, 0));
         assert_eq!(m.author, "someone");
     }
 
@@ -534,7 +567,7 @@ mod tests {
         let newer_api = parse_manifest(&GOOD.replace("api_version: 1", "api_version: 2"), "sample")
             .unwrap_err();
         assert!(
-            newer_api.contains("api_version 2 is not supported"),
+            newer_api.contains("api_version 2.0 is not supported"),
             "{newer_api}"
         );
 
@@ -543,6 +576,40 @@ mod tests {
 
         let not_a_mapping = parse_manifest("- a\n- b\n", "sample").unwrap_err();
         assert!(not_a_mapping.contains("mapping"), "{not_a_mapping}");
+    }
+
+    #[test]
+    fn api_version_is_major_minor_and_must_be_met_by_the_app() {
+        let with = |value: &str| {
+            parse_manifest(
+                &GOOD.replace("api_version: 1", &format!("api_version: {value}")),
+                "sample",
+            )
+        };
+        for ok in ["1", "\"1\"", "\"1.0\""] {
+            assert_eq!(with(ok).unwrap().api_version, ApiVersion::new(1, 0), "{ok}");
+        }
+        // 版の minor が、このアプリの API より新しい
+        let newer_minor = with("\"1.1\"").unwrap_err();
+        assert!(
+            newer_minor.contains("api_version 1.1 is not supported"),
+            "{newer_minor}"
+        );
+        assert!(
+            newer_minor.contains(&API_VERSION.to_string()),
+            "{newer_minor}"
+        );
+        for bad in ["\"one\"", "\"1.\"", "\"1.2.3\"", "true", "[1]", "-1"] {
+            let error = with(bad).unwrap_err();
+            assert!(error.contains("api_version"), "{bad}: {error}");
+        }
+        // 引用符のない小数は、`1.10` が `1.1` になるので受けず、書き方を案内する
+        for unquoted in ["1.0", "1.1", "1.10"] {
+            let error = with(unquoted).unwrap_err();
+            assert!(error.contains("must be in quotes"), "{unquoted}: {error}");
+        }
+        let missing = parse_manifest("name: sample\nversion: \"1\"\n", "sample").unwrap_err();
+        assert!(missing.contains("'api_version'"), "{missing}");
     }
 
     #[test]
@@ -676,7 +743,7 @@ mod tests {
             "{warnings:?}"
         );
         assert!(
-            warnings[1].contains("api_version 9 is not supported"),
+            warnings[1].contains("api_version 9.0 is not supported"),
             "{warnings:?}"
         );
 
@@ -803,7 +870,10 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("replies"),
         );
-        assert_eq!(outcome, Err("ValueError: bad".to_string()));
+        assert_eq!(
+            outcome,
+            Err(CommandError::Rejected("ValueError: bad".to_string()))
+        );
         stop_plugin("cmd");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -884,14 +954,6 @@ mod tests {
         let Some(python) = python_or_skip() else {
             return;
         };
-        let has_msgpack = std::process::Command::new(&python)
-            .args(["-c", "import msgpack"])
-            .output()
-            .is_ok_and(|out| out.status.success());
-        if !has_msgpack {
-            eprintln!("plugins: skipped (the msgpack package is not installed)");
-            return;
-        }
         let dir = scratch("raw");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/protocol/raw-python");
         let target = dir.join("raw-python");
@@ -919,19 +981,75 @@ mod tests {
         let outcome = reply
             .recv_timeout(Duration::from_secs(10))
             .expect("replies");
-        assert_eq!(
-            outcome,
-            Ok(Some(rmpv::Value::Map(vec![(
-                rmpv::Value::from("greeting"),
-                rmpv::Value::from("hi")
-            )])))
-        );
+        assert_eq!(outcome, Ok(Some(serde_json::json!({"greeting": "hi"}))));
         let log = log_text(&dir);
         assert!(
             log.contains("raw-python: echo {'greeting': 'hi'} for {'atom_id': 5, 'kind': 'atom'}"),
             "{log}"
         );
+        assert!(
+            log.contains("raw-python: YUI offers API 1.0 with 3 methods"),
+            "{log}"
+        );
         stop_plugin("raw-python");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `initialize` が、文書にあるメソッドの一覧と API の版を渡し、プラグインは `rpc.discover` で文書を読める
+    #[test]
+    fn initialize_carries_the_api_and_the_plugin_can_discover_it() {
+        let dir = scratch("discover");
+        let program = test_plugin_path();
+        make_plugin(
+            &dir,
+            "test-plugin",
+            &format!("command: [\"{program}\", \"stderr\"]\n"),
+            None,
+        );
+        let warnings = load_all(&dir, &["test-plugin".to_string()], None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // どちらの行も標準エラーから書かれる。`got initialized` が後なので、それを待つ。
+        while !log_text(&dir).contains("got initialized") && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let log = log_text(&dir);
+        assert!(
+            log.contains(
+                "test-plugin: initialize: protocolVersion=1 app=YUI api=1.0 methods=rpc.discover,structure/get,selection/get plugin=test-plugin"
+            ),
+            "{log}"
+        );
+        assert!(log.contains("test-plugin: got initialized"), "{log}");
+
+        let reply = invoke(
+            "test-plugin",
+            "plugin.test-plugin.ask",
+            &serde_json::json!({"args": {"method": "rpc.discover", "params": null}}),
+        )
+        .expect("running");
+        let outcome = reply
+            .recv_timeout(Duration::from_secs(10))
+            .expect("replies");
+        assert_eq!(
+            outcome,
+            Ok(Some(
+                serde_json::json!({"result": crate::plugin_api::document()})
+            ))
+        );
+        // 知らないメソッドは、JSON-RPC のエラー
+        let reply = invoke(
+            "test-plugin",
+            "plugin.test-plugin.ask",
+            &serde_json::json!({"args": {"method": "structure/put", "params": null}}),
+        )
+        .expect("running");
+        let outcome = reply
+            .recv_timeout(Duration::from_secs(10))
+            .expect("replies")
+            .expect("an answer");
+        assert_eq!(outcome.unwrap()["error"]["code"], -32601);
+        stop_plugin("test-plugin");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1014,7 +1132,41 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 登録が時間内に届かないプラグイン（`silent` は `hello` だけを送る）は、失敗になる
+    /// 新しい API が要る、名前が違う、`initialize` にエラーで答えるプラグインは、理由をつけて断る
+    #[test]
+    fn a_plugin_that_needs_a_newer_api_or_has_another_name_is_refused() {
+        let program = test_plugin_path();
+        // 版・名前・エラーの答えは、フォルダー（= `plugin.yaml` の名前）が `test-plugin` のときだけ区別できる
+        let load = |mode: &str, name: &str| {
+            let dir = scratch(mode);
+            make_plugin(
+                &dir,
+                name,
+                &format!("command: [\"{program}\", \"{mode}\"]\n"),
+                None,
+            );
+            let warnings = load_all(&dir, &[name.to_string()], None);
+            let _ = fs::remove_dir_all(&dir);
+            warnings
+        };
+        let newer = load("newapi", "test-plugin");
+        assert!(
+            newer.len() == 1 && newer[0].contains("needs API 1.9, but this app has"),
+            "{newer:?}"
+        );
+        let other = load("wrongname", "other");
+        assert!(
+            other.len() == 1 && other[0].contains("says its name is 'someone-else', not 'other'"),
+            "{other:?}"
+        );
+        let refuses = load("badinit", "test-plugin");
+        assert!(
+            refuses.len() == 1 && refuses[0].contains("unsupported protocol"),
+            "{refuses:?}"
+        );
+    }
+
+    /// `initialize` に時間内に答えないプラグイン（`silent`）は、失敗になる
     #[test]
     fn a_plugin_that_never_registers_fails_after_the_wait() {
         let dir = scratch("quiet");
@@ -1028,7 +1180,7 @@ mod tests {
         let warnings = load_all(&dir, &["test-plugin".to_string()], None);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            warnings[0].contains("did not register within 5 seconds"),
+            warnings[0].contains("did not answer initialize within 5 seconds"),
             "{warnings:?}"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -1083,13 +1235,7 @@ mod tests {
             &serde_json::json!({"target": null, "args": {"n": 3}}),
         )
         .expect("a oneshot plugin");
-        assert_eq!(
-            wait(echoed),
-            Ok(Some(rmpv::Value::Map(vec![(
-                rmpv::Value::from("n"),
-                rmpv::Value::from(3)
-            )])))
-        );
+        assert_eq!(wait(echoed), Ok(Some(serde_json::json!({"n": 3}))));
         // `commands` だけに書いたコマンドも呼べる。失敗は、その呼び出しの失敗
         let failed = invoke(
             "oneshot-one",
@@ -1097,7 +1243,10 @@ mod tests {
             &serde_json::json!({}),
         )
         .expect("a oneshot plugin");
-        assert_eq!(wait(failed), Err("boom".to_string()));
+        assert_eq!(
+            wait(failed),
+            Err(CommandError::Rejected("boom".to_string()))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1139,13 +1288,7 @@ mod tests {
             &serde_json::json!({"target": {"kind": "atom", "atom_id": 7}, "args": {"word": "hi"}}),
         )
         .expect("a oneshot plugin");
-        assert_eq!(
-            wait(said),
-            Ok(Some(rmpv::Value::Map(vec![(
-                rmpv::Value::from("echo"),
-                rmpv::Value::from("hi")
-            )])))
-        );
+        assert_eq!(wait(said), Ok(Some(serde_json::json!({"echo": "hi"}))));
         assert!(
             log_text(&dir).contains("py-once: said hi at 7"),
             "{}",
@@ -1155,7 +1298,10 @@ mod tests {
         // 宣言していないコマンド（`boom` は `plugin.yaml` にない）も、渡せば実行される。例外は理由つきの失敗
         let boom = invoke("py-once", "plugin.py-once.boom", &serde_json::json!({}))
             .expect("a oneshot plugin");
-        assert_eq!(wait(boom), Err("ValueError: bad".to_string()));
+        assert_eq!(
+            wait(boom),
+            Err(CommandError::Rejected("ValueError: bad".to_string()))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

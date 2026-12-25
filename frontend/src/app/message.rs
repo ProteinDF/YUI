@@ -186,11 +186,15 @@ pub enum Message {
     PluginsDialogClose,
     /// 一覧で、このプラグインの有効・無効を切り替える（設定に書く。次回の起動から効く）
     PluginToggled(String),
-    /// プラグインのコマンドが終わった。失敗なら理由が入る（そのプラグインは外される）
+    /// プラグインのコマンドが終わった。失敗なら理由が入る（プラグインが使えなくなった失敗なら、そのプラグインは外される）
+    #[cfg(not(target_arch = "wasm32"))]
     PluginCommandDone {
         plugin: String,
-        result: Result<(), String>,
+        result: Result<(), crate::plugin_process::child::CommandError>,
     },
+    /// プラグインが、アプリの状態を読む要求を送った（更新ループで答える）
+    #[cfg(not(target_arch = "wasm32"))]
+    PluginApi(crate::plugin_api::ApiCall),
     /// 分子図の視点が変わった（ドラッグ、ホイール、構造に合わせた結果）
     ViewportCameraChanged {
         id: crate::viewport::ViewportId,

@@ -112,26 +112,37 @@ impl Yui {
                     let _ = (plugin, id, payload);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Message::PluginCommandDone { plugin, result } => {
-                if let Err(reason) = result {
-                    // 常駐のプラグインは、失敗したら外す（項目が消え、押せなくなる）。アプリは続ける。
-                    // 都度呼び出しのプラグインは、その呼び出しが失敗しただけなので、外さない。
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let oneshot = crate::plugins::is_oneshot(&plugin);
-                    #[cfg(target_arch = "wasm32")]
-                    let oneshot = false;
-                    if oneshot {
-                        self.status_message = Some(StatusMessage::warning(format!(
-                            "Plugin {plugin}: the command failed: {reason}"
-                        )));
-                    } else {
-                        #[cfg(not(target_arch = "wasm32"))]
+                if let Err(error) = result {
+                    // 使えなくなったプラグインは外す（項目が消え、押せなくなる）。アプリは続ける。
+                    let unusable = crate::plugin_menu::disables_plugin(
+                        &error,
+                        crate::plugins::is_oneshot(&plugin),
+                    );
+                    let reason = error.reason().to_string();
+                    if unusable {
                         crate::plugin_menu::mark_failed(&plugin, &reason);
                         self.status_message = Some(StatusMessage::warning(format!(
                             "Plugin {plugin} failed and was disabled: {reason}"
                         )));
+                    } else {
+                        self.status_message = Some(StatusMessage::warning(format!(
+                            "Plugin {plugin}: the command failed: {reason}"
+                        )));
                     }
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Message::PluginApi(call) => {
+                crate::plugin_api::answer(
+                    &call,
+                    &crate::plugin_api::ApiContext {
+                        state: &self.state,
+                        model_atom_ranges: &self.model_atom_ranges,
+                        selection: &self.selection,
+                    },
+                );
             }
             Message::PluginsDialogOpen => {
                 #[cfg(not(target_arch = "wasm32"))]

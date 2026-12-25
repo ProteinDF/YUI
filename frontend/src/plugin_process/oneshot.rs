@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
-use super::child::{CommandOutcome, resolve_program};
+use super::child::{CommandError, CommandOutcome, resolve_program};
+use super::convert;
 use super::protocol::PROTOCOL_VERSION;
 use crate::plugins::append_log;
 
@@ -98,7 +99,12 @@ impl OneshotPlugin {
         );
         let command = command.to_string();
         thread::spawn(move || {
-            let outcome = run_once(&name, &folder, &template, &log, &command, &target, &args);
+            let outcome = run_once(&name, &folder, &template, &log, &command, &target, &args)
+                .and_then(|value| match value {
+                    None => Ok(None),
+                    Some(value) => convert::to_json(&value).map(Some),
+                })
+                .map_err(CommandError::Rejected);
             let _ = tx.send(outcome);
         });
         rx
@@ -150,7 +156,7 @@ fn run_once(
     command: &str,
     target: &Value,
     args: &Value,
-) -> CommandOutcome {
+) -> Result<Option<Value>, String> {
     let temp =
         TempDir::create(name).map_err(|e| format!("cannot create a temporary folder ({e})"))?;
     let input = temp.0.join(INPUT_FILE);
@@ -338,8 +344,11 @@ mod tests {
         let plugin = plugin(&scratch, "oneshot-echo");
         let args = Value::Map(vec![(Value::from("n"), Value::from(3))]);
         let target = Value::Map(vec![(Value::from("kind"), Value::from("atom"))]);
-        let rx = plugin.call("plugin.test-plugin.echo", target, args.clone());
-        assert_eq!(rx.recv_timeout(WAIT).expect("an answer"), Ok(Some(args)));
+        let rx = plugin.call("plugin.test-plugin.echo", target, args);
+        assert_eq!(
+            rx.recv_timeout(WAIT).expect("an answer"),
+            Ok(Some(serde_json::json!({"n": 3})))
+        );
     }
 
     #[test]
@@ -349,10 +358,13 @@ mod tests {
         let rx = plugin.call("plugin.test-plugin.fail", Value::Nil, Value::Nil);
         assert_eq!(
             rx.recv_timeout(WAIT).expect("an answer"),
-            Err("boom".to_string())
+            Err(CommandError::Rejected("boom".to_string()))
         );
         let rx = plugin.call("plugin.test-plugin.echo", Value::Nil, Value::from(1));
-        assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(Some(Value::from(1))));
+        assert_eq!(
+            rx.recv_timeout(WAIT).unwrap(),
+            Ok(Some(serde_json::json!(1)))
+        );
     }
 
     #[test]
@@ -360,7 +372,12 @@ mod tests {
         let scratch = Scratch::new("exit");
         let plugin = plugin(&scratch, "oneshot-exit");
         let rx = plugin.call("plugin.test-plugin.exit", Value::Nil, Value::Nil);
-        let reason = rx.recv_timeout(WAIT).unwrap().unwrap_err();
+        let reason = rx
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap_err()
+            .reason()
+            .to_string();
         assert!(reason.contains("exited with"), "{reason}");
         assert!(reason.contains("goodbye from exit"), "{reason}");
     }
@@ -401,7 +418,7 @@ mod tests {
         for (i, rx) in receivers.into_iter().enumerate() {
             assert_eq!(
                 rx.recv_timeout(WAIT).expect("an answer"),
-                Ok(Some(Value::from(i as i64)))
+                Ok(Some(serde_json::json!(i)))
             );
         }
     }
@@ -420,7 +437,12 @@ mod tests {
             &scratch.log(),
         );
         let rx = plugin.call("x", Value::Nil, Value::Nil);
-        let reason = rx.recv_timeout(WAIT).unwrap().unwrap_err();
+        let reason = rx
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap_err()
+            .reason()
+            .to_string();
         assert!(reason.contains("cannot start"), "{reason}");
     }
 
@@ -441,7 +463,12 @@ mod tests {
         }
         assert!(started(), "the call never started");
         kill_where(|name| name == "oneshot-kill");
-        let reason = rx.recv_timeout(WAIT).expect("an answer").unwrap_err();
+        let reason = rx
+            .recv_timeout(WAIT)
+            .expect("an answer")
+            .unwrap_err()
+            .reason()
+            .to_string();
         assert!(reason.contains("exited with"), "{reason}");
     }
 }
