@@ -1,6 +1,7 @@
-"""Example plugin (oneshot mode): a new process runs for each call and writes a line to plugin.log.
+"""Example plugin (mode: on_demand): a new process runs for each call and writes a line to plugin.log.
 
-The menu items are written in plugin.yaml. register() is called in the new process only to find the command.
+The menu items are written in plugin.yaml, because no process runs until a command is called. register() is called in
+the new process, and YUI uses only its commands.
 """
 
 import os
@@ -15,4 +16,4 @@ def register(app):
         else:
             app.log(f"{greeting} about {ctx.target} (process {os.getpid()})")
 
-    app.add_command("plugin.hello-oneshot.say", say_hello)
+    app.add_command("plugin.hello-on-demand.say", say_hello)

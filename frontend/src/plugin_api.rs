@@ -480,12 +480,10 @@ impl PluginFiles {
 
     /// プロセスが止まったとき。フォルダーを、中のファイルごと消す。この後は、何も作らない。
     fn stop(&self) {
-        let dir = {
-            let mut state = lock(&self.state);
-            state.stopped = true;
-            state.dir.take()
-        };
-        if let Some(dir) = dir {
+        // 消し終えるまで持ち続ける。別のスレッドが消している途中なら、済むまで待つ（戻ったら、フォルダーはない）。
+        let mut state = lock(&self.state);
+        state.stopped = true;
+        if let Some(dir) = state.dir.take() {
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -811,5 +809,97 @@ mod tests {
         // やめた要求のファイルはない
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
         files.stop();
+
+        on_demand_calls_can_ask_for_data_and_leave_nothing(&mut app, &mut messages);
+    }
+
+    /// `on_demand` のプロセスからの要求も、同じ経路で答える。終わったあとと、途中で止めたあとに、
+    /// プロセスと一時フォルダーが残らない。
+    fn on_demand_calls_can_ask_for_data_and_leave_nothing(
+        app: &mut Yui,
+        messages: &mut iced::futures::stream::BoxStream<'static, Message>,
+    ) {
+        use crate::plugin_process::child::test_plugin_path;
+        use crate::plugin_process::on_demand::{
+            Calls, assert_process_is_gone, test_launch, test_plugin,
+        };
+        use crate::plugin_process::private_files::PrivateDir;
+        use iced::futures::FutureExt;
+
+        const WAIT: Duration = Duration::from_secs(30);
+        // `done` が値を返すまで、アプリの更新ループを回す
+        let mut run_app = |done: &mut dyn FnMut() -> Option<Value>| -> Value {
+            let deadline = std::time::Instant::now() + WAIT;
+            loop {
+                while let Some(Some(message)) = messages.next().now_or_never() {
+                    let _ = app.update(message);
+                }
+                if let Some(value) = done() {
+                    return value;
+                }
+                assert!(std::time::Instant::now() < deadline, "no answer");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let scratch = PrivateDir::create("on-demand-api").unwrap();
+        let calls = Arc::new(Calls::default());
+        let plugin = test_plugin(scratch.path(), "od-api", "", &calls);
+
+        let rx = plugin.call("plugin.od-api.look", Value::Null, Value::Null);
+        let seen = run_app(&mut || rx.try_recv().ok().map(|o| o.unwrap().unwrap()));
+        assert_eq!(seen["selection"], json!({"result": {"atoms": [2, 5]}}));
+        let structure = &seen["structure"]["result"];
+        assert!(structure["atomCount"].as_u64().unwrap() > 0, "{seen}");
+        // プラグインは、答える前にファイルを読めた
+        assert!(seen["bytes"].as_u64().unwrap() > 0, "{seen}");
+        assert!(calls.wait_until_idle(WAIT));
+        let folder = |path: &str| PathBuf::from(path).parent().unwrap().to_path_buf();
+        assert!(!folder(structure["path"].as_str().unwrap()).exists());
+        assert_process_is_gone(seen["pid"].as_u64().unwrap());
+
+        // 構造のファイルを受け取ったまま止まらない、`on_demand` の呼び出しと `resident` のプロセスを、
+        // アプリを終えるときと同じ処理で止める
+        let command = [test_plugin_path(), String::new(), "od-resident".into()];
+        let launch = test_launch(scratch.path(), "od-resident", &command);
+        let resident = Arc::new(launch.spawn().unwrap());
+        launch.initialize(&resident).unwrap();
+        launch.confirm(&resident).unwrap();
+        let waiting = [
+            plugin.call("plugin.od-api.hold", Value::Null, Value::Null),
+            resident.invoke("plugin.od-resident.hold", Value::Null, Value::Null),
+        ];
+        let held = run_app(&mut || {
+            let log = fs::read_to_string(scratch.path().join("plugin.log")).unwrap_or_default();
+            let found: Vec<Value> = log
+                .split("holding ")
+                .skip(1)
+                .filter_map(|rest| {
+                    let (path, pid) = rest.split_once(".\n")?.0.split_once(" in ")?;
+                    Some(json!({"path": path, "pid": pid.parse::<u64>().ok()?}))
+                })
+                .collect();
+            (found.len() == 2).then(|| json!(found))
+        });
+        let held = held.as_array().unwrap();
+        for one in held {
+            assert!(PathBuf::from(one["path"].as_str().unwrap()).is_file());
+        }
+        // 上限は、混んだ計算機でも足りる長さ（アプリでは 2 秒）。止まらないプロセスを待ち続けないことを見る。
+        let limit = Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        assert!(crate::plugins::stop_processes(
+            vec![resident.clone()],
+            &calls,
+            limit
+        ));
+        assert!(started.elapsed() < limit);
+        for one in held {
+            assert!(!folder(one["path"].as_str().unwrap()).exists());
+            assert_process_is_gone(one["pid"].as_u64().unwrap());
+        }
+        // `resident` の失敗は、`stop_processes` が戻った少しあとに届くことがある（読み取りのスレッドが渡す）
+        for rx in waiting {
+            assert!(rx.recv_timeout(WAIT).expect("an answer").is_err());
+        }
     }
 }
