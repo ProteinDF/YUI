@@ -31,17 +31,6 @@ pub fn command_for(python: &str, folder: &Path, name: &str, version: &str) -> Ve
     ]
 }
 
-/// `oneshot` のプラグインを動かすコマンド。`{input}` と `{output}` は、呼ぶたびに置き換える。
-pub fn oneshot_command_for(python: &str, folder: &Path, name: &str, version: &str) -> Vec<String> {
-    let mut argv = command_for(python, folder, name, version);
-    argv.extend([
-        "--oneshot".to_string(),
-        super::oneshot::INPUT_PLACEHOLDER.to_string(),
-        super::oneshot::OUTPUT_PLACEHOLDER.to_string(),
-    ]);
-    argv
-}
-
 #[cfg(test)]
 /// 動く Python。見つからない環境（Python が入っていない）では `None`で、テストは読み飛ばす。
 pub(crate) fn find_python() -> Option<String> {
@@ -62,11 +51,9 @@ mod tests {
     use crate::plugin_process::child::{
         ChildPlugin, CommandError, CommandOutcome, InitializeError,
     };
-    use crate::plugin_process::convert;
     use crate::plugin_process::protocol::{
         ApiInfo, ApiVersion, AppInfo, InitializeParams, PluginInfo,
     };
-    use rmpv::Value as Mp;
     use serde_json::{Value, json};
     use std::fs;
     use std::path::PathBuf;
@@ -76,14 +63,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const WAIT: Duration = Duration::from_secs(10);
-
-    /// `msgpack` のパッケージが入っているか
-    fn has_msgpack_package(python: &str) -> bool {
-        Command::new(python)
-            .args(["-c", "import msgpack"])
-            .output()
-            .is_ok_and(|out| out.status.success())
-    }
 
     struct Scratch(PathBuf);
 
@@ -118,7 +97,7 @@ mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            crate::plugin_process::child::remove_scratch(&self.0);
         }
     }
 
@@ -200,22 +179,6 @@ def register(app):
             .notify("initialized", json!({}))
             .expect("initialized");
         plugin
-    }
-
-    /// 自前の実装と、`msgpack` のパッケージ（あれば）の両方で確かめる（`oneshot` の入出力に使う）
-    fn for_each_msgpack(test: impl Fn(&str, bool)) {
-        let Some(python) = find_python() else {
-            eprintln!("runner: skipped (no Python found)");
-            return;
-        };
-        test(&python, true);
-        if has_msgpack_package(&python) {
-            test(&python, false);
-        } else {
-            eprintln!(
-                "runner: the msgpack package is not installed; only the built-in one was tested"
-            );
-        }
     }
 
     /// Python が見つかったときだけ試す
@@ -510,126 +473,46 @@ def register(app):
         });
     }
 
-    /// ランナーを `--oneshot` で動かす呼び出し方（`builtin` なら自前の msgpack を使わせる）
-    fn oneshot_plugin(
-        python: &str,
-        scratch: &Scratch,
-        source: &str,
-        builtin: bool,
-    ) -> crate::plugin_process::oneshot::OneshotPlugin {
-        let folder = scratch.plugin(source);
-        let mut argv = oneshot_command_for(python, &folder, "sample", "0.1.0");
-        if builtin {
-            argv.push("--builtin-msgpack".into());
-        }
-        crate::plugin_process::oneshot::OneshotPlugin::new("sample", &folder, argv, &scratch.log())
-    }
-
+    /// 構造のファイルを読むための、ランナーの自前の msgpack の読み取り（Python の API（フェーズ 6k-x）で使う）
     #[test]
-    fn the_oneshot_command_has_the_input_and_output_marks_at_the_end() {
-        let argv = oneshot_command_for("python3", Path::new("/p/sample"), "sample", "0.1.0");
-        assert_eq!(
-            &argv[argv.len() - 3..],
-            ["--oneshot", "{input}", "{output}"]
-        );
-        assert!(crate::plugin_process::oneshot::has_placeholders(&argv));
-    }
-
-    #[test]
-    fn a_oneshot_call_runs_one_command_and_returns_its_value() {
-        for_each_msgpack(|python, builtin| {
-            let scratch = Scratch::new("once");
-            let plugin = oneshot_plugin(python, &scratch, PLUGIN, builtin);
-            let value = Mp::Map(vec![
-                (Mp::from("n"), Mp::from(-70_000)),
-                (Mp::from("text"), Mp::from("日本語")),
-                (Mp::from("list"), Mp::Array(vec![Mp::Nil, Mp::F64(2.5)])),
-            ]);
-            let rx = plugin.call("plugin.sample.echo", Mp::Nil, value.clone());
-            assert_eq!(
-                rx.recv_timeout(WAIT).expect("an answer"),
-                Ok(Some(convert::to_json(&value).unwrap())),
-                "builtin={builtin}"
-            );
-        });
-    }
-
-    #[test]
-    fn a_oneshot_call_gets_the_target_and_print_goes_to_the_log() {
-        for_each_msgpack(|python, builtin| {
-            let scratch = Scratch::new("once-target");
-            let plugin = oneshot_plugin(python, &scratch, PLUGIN, builtin);
-            let target = Mp::Map(vec![
-                (Mp::from("kind"), Mp::from("atom")),
-                (Mp::from("atom_id"), Mp::from(12)),
-            ]);
-            let rx = plugin.call("plugin.sample.target", target, Mp::Nil);
-            assert_eq!(rx.recv_timeout(WAIT).expect("an answer"), Ok(None));
-            let log = scratch.log_text();
-            assert!(
-                log.contains("sample: target={'kind': 'atom', 'atom_id': 12}"),
-                "{log}"
-            );
-            assert!(log.contains("sample: printed to stdout"), "{log}");
-        });
-    }
-
-    #[test]
-    fn a_oneshot_failure_has_its_reason() {
-        for_each_msgpack(|python, builtin| {
-            let scratch = Scratch::new("once-fail");
-            let plugin = oneshot_plugin(python, &scratch, PLUGIN, builtin);
-            let rx = plugin.call("plugin.sample.boom", Mp::Nil, Mp::Nil);
-            assert_eq!(rx.recv_timeout(WAIT).unwrap(), rejected("ValueError: boom"));
-            let rx = plugin.call("plugin.sample.nope", Mp::Nil, Mp::Nil);
-            let reason = rx
-                .recv_timeout(WAIT)
-                .unwrap()
-                .unwrap_err()
-                .reason()
-                .to_string();
-            assert!(reason.contains("unknown command"), "{reason}");
-            // 送れない値を返したときも、失敗の結果になる
-            let rx = plugin.call("plugin.sample.unsendable", Mp::Nil, Mp::Nil);
-            let reason = rx
-                .recv_timeout(WAIT)
-                .unwrap()
-                .unwrap_err()
-                .reason()
-                .to_string();
-            assert!(reason.contains("cannot be sent"), "{reason}");
-        });
-    }
-
-    #[test]
-    fn a_oneshot_plugin_that_fails_to_register_reports_the_last_stderr_line() {
-        for_each_msgpack(|python, builtin| {
-            let scratch = Scratch::new("once-register");
-            let plugin = oneshot_plugin(
-                python,
-                &scratch,
-                "def register(app):\n    raise RuntimeError('cannot register')\n",
-                builtin,
-            );
-            let rx = plugin.call("plugin.sample.echo", Mp::Nil, Mp::Nil);
-            let reason = rx
-                .recv_timeout(WAIT)
-                .unwrap()
-                .unwrap_err()
-                .reason()
-                .to_string();
-            assert!(
-                reason.contains("register failed: RuntimeError: cannot register"),
-                "{reason}"
-            );
+    fn the_built_in_msgpack_reader_reads_what_yui_writes() {
+        with_python(|python| {
+            let scratch = Scratch::new("msgpack");
+            let value = json!({
+                "format": "yui.structure",
+                "model": null,
+                "id": (0..70_000).step_by(700).collect::<Vec<u32>>(),
+                "x": [1.5, -2.25],
+                "numbers": [-1, -100, -40_000, 3_000_000_000u64, 1_099_511_627_776i64],
+                "name": ["CA", "日本語", "x".repeat(300)],
+                "flags": [true, false],
+            });
+            let mut bytes = Vec::new();
+            let packed = rmpv::ext::to_value(&value).expect("msgpack");
+            rmpv::encode::write_value(&mut bytes, &packed).expect("encode");
+            let (data, runner) = (scratch.0.join("data"), scratch.0.join("runner.py"));
+            fs::write(&data, bytes).unwrap();
+            fs::write(&runner, RUNNER).unwrap();
+            let script = "import json, runpy, sys\n\
+                          runner = runpy.run_path(sys.argv[1], run_name='runner')\n\
+                          data = open(sys.argv[2], 'rb').read()\n\
+                          print(json.dumps(runner['_builtin_unpackb'](data)))\n";
+            let out = Command::new(python)
+                .args(["-c", script])
+                .args([&runner, &data])
+                .output()
+                .unwrap();
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{errors}");
+            let read: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+            assert_eq!(read, value);
         });
     }
 
     #[test]
     fn closing_the_standard_input_ends_the_runner() {
-        for_each_msgpack(|python, builtin| {
+        with_python(|python| {
             let scratch = Scratch::new("stop");
-            let _ = builtin;
             let plugin = start_initialized(python, &scratch, PLUGIN);
             let started = Instant::now();
             plugin.shutdown(WAIT);

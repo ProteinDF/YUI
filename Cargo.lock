@@ -6010,7 +6010,6 @@ dependencies = [
  "proteindf-bridge",
  "reqwest",
  "rfd",
- "rmp-serde",
  "rmpv",
  "serde",
  "serde_json",

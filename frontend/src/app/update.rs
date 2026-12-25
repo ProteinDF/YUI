@@ -118,7 +118,7 @@ impl Yui {
                     // 使えなくなったプラグインは外す（項目が消え、押せなくなる）。アプリは続ける。
                     let unusable = crate::plugin_menu::disables_plugin(
                         &error,
-                        crate::plugins::is_oneshot(&plugin),
+                        crate::plugins::is_on_demand(&plugin),
                     );
                     let reason = error.reason().to_string();
                     if unusable {

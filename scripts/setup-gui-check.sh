@@ -111,4 +111,4 @@ echo
 echo "Done. Start the app with the check folder:"
 echo "  XDG_CONFIG_HOME=\"$CHECK\" ./target/debug/yui-frontend"
 echo "Then open View > Plugins... and check the list (the state of each example, the layout, Disable),"
-echo "View > Say hello / Say hello (oneshot), and the right-click items on the 3D view (plugin.log shows the result)."
+echo "View > Say hello / Say hello (on demand), and the right-click items on the 3D view (plugin.log shows the result)."
