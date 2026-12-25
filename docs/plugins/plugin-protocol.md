@@ -129,7 +129,7 @@ menu_items:
   - {location: menu/view, order: 500, label: "Say once", command: plugin.say-once.say, args: {greeting: hi}}
 ```
 
-For each call YUI creates a fresh temporary folder, writes the input file there, replaces `{input}` and `{output}` in the arguments by the two paths, runs the program, reads the output file and deletes the folder. Both files are one msgpack map, with no length in front:
+For each call YUI creates a fresh temporary folder that only the user can open, writes the input file there, replaces `{input}` and `{output}` in the arguments by the two paths, runs the program, reads the output file and deletes the folder. Both files are one msgpack map, with no length in front:
 
 - Input: `v`, `command`, `target`, `args` (the same as in `command/execute`).
 - Output: `v`, `ok`, `error`, `result` (`ok` is true or false, `error` is the reason when `ok` is false).

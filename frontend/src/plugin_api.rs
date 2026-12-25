@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -21,6 +21,7 @@ use yui_core::state::AppState;
 
 use crate::app::Message;
 use crate::plugin_process::child::ApiHandler;
+use crate::plugin_process::private_files::{create_private_dir, random_dir, write_private_file};
 use crate::plugin_process::protocol::RpcError;
 
 /// 組み込んだ OpenRPC の文書
@@ -417,35 +418,6 @@ impl std::fmt::Debug for FilesState {
     }
 }
 
-/// 自分だけが使えるフォルダーを、新しく作る。既に何か（フォルダー、symlink など）があれば失敗する。
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    #[allow(unused_mut)]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
-}
-
-/// 自分だけが読み書きできるファイルを、新しく作って書く。既に何か（symlink も）があれば失敗する。
-fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    file.write_all(bytes).inspect_err(|_| {
-        let _ = fs::remove_file(path);
-    })
-}
-
-/// 一時フォルダーのパス。名前は推測できない（OS の乱数、128 ビット）。
-fn random_dir(plugin: &str) -> io::Result<PathBuf> {
-    let mut random = [0u8; 16];
-    getrandom::fill(&mut random).map_err(io::Error::other)?;
-    let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(std::env::temp_dir().join(format!("yui-plugin-{plugin}-{random}")))
-}
-
 impl PluginFiles {
     fn new(plugin: &str) -> Self {
         Self {
@@ -554,23 +526,6 @@ mod tests {
             reply: Arc::new(Mutex::new(Some(tx))),
         };
         (call, rx)
-    }
-
-    /// テスト用の親フォルダー（終わりに消す）
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            let dir = random_dir("test").unwrap();
-            create_private_dir(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 
     #[test]
@@ -788,47 +743,12 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_or_a_link_that_exists_is_not_used() {
-        let scratch = Scratch::new();
-        // 既にあるフォルダー
-        let folder = scratch.0.join("folder");
-        fs::create_dir(&folder).unwrap();
-        let error = create_private_dir(&folder).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        // 既にあるファイル
-        let file = scratch.0.join("file");
-        fs::write(&file, b"mine").unwrap();
-        let error = write_private_file(&file, b"other").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&file).unwrap(), b"mine");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            // フォルダーへの symlink と、先のない symlink
-            let to_folder = scratch.0.join("to-folder");
-            symlink(&folder, &to_folder).unwrap();
-            assert!(create_private_dir(&to_folder).is_err());
-            let missing = scratch.0.join("missing");
-            let dangling = scratch.0.join("dangling");
-            symlink(&missing, &dangling).unwrap();
-            assert!(create_private_dir(&dangling).is_err());
-            // ファイルへの symlink はたどらない
-            let to_file = scratch.0.join("to-file");
-            symlink(&file, &to_file).unwrap();
-            assert!(write_private_file(&to_file, b"other").is_err());
-            assert_eq!(fs::read(&file).unwrap(), b"mine");
-            assert!(write_private_file(&dangling, b"other").is_err());
-            assert!(!missing.exists());
-        }
-    }
-
-    #[test]
     fn a_link_put_at_the_next_file_name_is_not_followed() {
         #[cfg(unix)]
         {
-            let scratch = Scratch::new();
-            let victim = scratch.0.join("victim");
+            use crate::plugin_process::private_files::PrivateDir;
+            let scratch = PrivateDir::create("test").unwrap();
+            let victim = scratch.path().join("victim");
             fs::write(&victim, b"mine").unwrap();
             let files = PluginFiles::new("link");
             let first = files.write("structure", "msgpack", b"x").unwrap();
@@ -851,6 +771,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            use std::path::Path;
             let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(path.parent().unwrap()), 0o700);
             assert_eq!(mode(&path), 0o600);

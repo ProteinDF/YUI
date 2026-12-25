@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::child::{CommandError, CommandOutcome, resolve_program};
 use super::convert;
+use super::private_files::{PrivateDir, write_private_file};
 use super::protocol::PROTOCOL_VERSION;
 use crate::plugins::append_log;
 
@@ -56,8 +57,6 @@ struct OutputFile {
 
 /// 動いている呼び出しのプロセス（プラグインの名前つき。YUI を終えるときに止める）
 static RUNNING: Mutex<Vec<(String, Arc<Mutex<Child>>)>> = Mutex::new(Vec::new());
-/// 一時フォルダの名前を分けるための通し番号
-static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -129,25 +128,6 @@ fn kill_where(matches: impl Fn(&str) -> bool) {
     });
 }
 
-/// 一時フォルダ（終わりに消す）
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn create(name: &str) -> std::io::Result<Self> {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("yui-plugin-{name}-{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        Ok(TempDir(dir))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn run_once(
     name: &str,
     folder: &Path,
@@ -158,9 +138,10 @@ fn run_once(
     args: &Value,
 ) -> Result<Option<Value>, String> {
     let temp =
-        TempDir::create(name).map_err(|e| format!("cannot create a temporary folder ({e})"))?;
-    let input = temp.0.join(INPUT_FILE);
-    let output = temp.0.join(OUTPUT_FILE);
+        PrivateDir::create(name).map_err(|e| format!("cannot create a temporary folder ({e})"))?;
+    let input = temp.path().join(INPUT_FILE);
+    // 出力ファイルはプラグインが作る。ほかの利用者から守るのは、フォルダーの権限である。
+    let output = temp.path().join(OUTPUT_FILE);
 
     let body = rmp_serde::to_vec_named(&InputFile {
         v: PROTOCOL_VERSION,
@@ -169,7 +150,7 @@ fn run_once(
         args,
     })
     .map_err(|e| format!("cannot write the input file ({e})"))?;
-    fs::write(&input, body).map_err(|e| format!("cannot write the input file ({e})"))?;
+    write_private_file(&input, &body).map_err(|e| format!("cannot write the input file ({e})"))?;
 
     let argv: Vec<String> = template
         .iter()
@@ -312,16 +293,17 @@ mod tests {
         )
     }
 
-    fn temp_dirs_of(name: &str) -> usize {
+    fn temp_dirs_of(name: &str) -> Vec<PathBuf> {
         let prefix = format!("yui-plugin-{name}-");
         fs::read_dir(std::env::temp_dir())
             .map(|entries| {
                 entries
                     .flatten()
                     .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-                    .count()
+                    .map(|e| e.path())
+                    .collect()
             })
-            .unwrap_or(0)
+            .unwrap_or_default()
     }
 
     #[test]
@@ -402,10 +384,12 @@ mod tests {
             let rx = plugin.call("plugin.test-plugin.echo", Value::Nil, Value::Nil);
             rx.recv_timeout(WAIT).unwrap().unwrap();
         }
-        // 失敗した呼び出しでも消える
-        let rx = plugin.call("plugin.test-plugin.fail", Value::Nil, Value::Nil);
-        rx.recv_timeout(WAIT).unwrap().unwrap_err();
-        assert_eq!(temp_dirs_of(name), 0);
+        // 失敗した呼び出しでも消える（エラーの答え、出力ファイルを書かずに終わる）
+        for command in ["plugin.test-plugin.fail", "plugin.test-plugin.exit"] {
+            let rx = plugin.call(command, Value::Nil, Value::Nil);
+            rx.recv_timeout(WAIT).unwrap().unwrap_err();
+        }
+        assert_eq!(temp_dirs_of(name), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -444,10 +428,11 @@ mod tests {
             .reason()
             .to_string();
         assert!(reason.contains("cannot start"), "{reason}");
+        assert_eq!(temp_dirs_of("oneshot-nobin"), Vec::<PathBuf>::new());
     }
 
     #[test]
-    fn a_running_call_is_stopped_by_kill_all() {
+    fn a_running_call_has_private_files_and_leaves_none_when_it_is_stopped() {
         let scratch = Scratch::new("kill");
         let plugin = plugin(&scratch, "oneshot-kill");
         let rx = plugin.call("plugin.test-plugin.hang", Value::Nil, Value::Nil);
@@ -462,6 +447,18 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(started(), "the call never started");
+        // 動いている間のフォルダーと入力ファイルは、利用者だけが使える
+        let dirs = temp_dirs_of("oneshot-kill");
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        let input = dirs[0].join(INPUT_FILE);
+        assert!(input.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dirs[0]), 0o700);
+            assert_eq!(mode(&input), 0o600);
+        }
         kill_where(|name| name == "oneshot-kill");
         let reason = rx
             .recv_timeout(WAIT)
@@ -470,5 +467,6 @@ mod tests {
             .reason()
             .to_string();
         assert!(reason.contains("exited with"), "{reason}");
+        assert_eq!(temp_dirs_of("oneshot-kill"), Vec::<PathBuf>::new());
     }
 }

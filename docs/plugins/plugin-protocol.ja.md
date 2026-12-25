@@ -129,7 +129,7 @@ menu_items:
   - {location: menu/view, order: 500, label: "Say once", command: plugin.say-once.say, args: {greeting: hi}}
 ```
 
-呼ぶたびに、YUI は新しい一時フォルダーを作り、そこに入力ファイルを書き、引数の `{input}` と `{output}` を 2 つのパスに置き換えてプログラムを実行し、出力ファイルを読んで、フォルダーを消します。どちらのファイルも、長さを前に付けない、1 つの msgpack の連想配列です。
+呼ぶたびに、YUI は、利用者だけが開ける新しい一時フォルダーを作り、そこに入力ファイルを書き、引数の `{input}` と `{output}` を 2 つのパスに置き換えてプログラムを実行し、出力ファイルを読んで、フォルダーを消します。どちらのファイルも、長さを前に付けない、1 つの msgpack の連想配列です。
 
 - 入力: `v`、`command`、`target`、`args`（`command/execute` と同じ）。
 - 出力: `v`、`ok`、`error`、`result`（`ok` は真か偽。`ok` が偽のとき、`error` は理由）。
