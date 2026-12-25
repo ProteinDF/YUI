@@ -15,8 +15,8 @@ use crate::menu::{
     CommandInvocation, CommandItem, CommandRegistry, ItemStyle, MenuContext, MenuItem,
     MenuRegistry, MenuTarget, location,
 };
-use crate::plugin_process::child::CommandOutcome;
-use crate::plugin_process::{convert, protocol};
+use crate::plugin_process::child::{CommandError, CommandOutcome};
+use crate::plugin_process::protocol;
 
 /// 読み込めたプラグインが登録したもの（起動のとき、アプリを作る前に入る）
 #[derive(Debug, Clone, PartialEq)]
@@ -37,7 +37,7 @@ pub struct ItemSpec {
     pub args: Value,
 }
 
-/// プラグインが `register` で宣言した内容を検査する。識別子は `plugin.<name>.` で始まり、場所は §8.7 の一覧にあり、
+/// プラグインが `initialize` の答えで宣言した内容（`oneshot` は `plugin.yaml` の内容）を検査する。識別子は `plugin.<name>.` で始まり、場所は §8.7 の一覧にあり、
 /// 項目のコマンドはそのプラグインが宣言したものでなければならない。違えば、そのプラグインは失敗になる。
 pub fn contribution_from_register(
     plugin: &str,
@@ -63,14 +63,12 @@ pub fn contribution_from_register(
         }
         let order = i32::try_from(item.order)
             .map_err(|_| format!("menu item '{}': the order is out of range", item.label))?;
-        let args = convert::to_json(&item.args)
-            .map_err(|e| format!("menu item '{}': args cannot be used ({e})", item.label))?;
         items.push(ItemSpec {
             location: item.location,
             order,
             label: item.label,
             command: item.command,
-            args,
+            args: item.args,
         });
     }
     Ok(Contribution {
@@ -186,8 +184,14 @@ fn target_json(target: Option<&MenuTarget>) -> Value {
 }
 
 /// プラグインの返事を、コマンドの結果にする（成功なら `Ok`、失敗なら理由。返した値は、今は使わない）
-pub fn command_outcome(reply: CommandOutcome) -> Result<(), String> {
+pub fn command_outcome(reply: CommandOutcome) -> Result<(), CommandError> {
     reply.map(|_| ())
+}
+
+/// この失敗で、プラグインを無効にするか。常駐のプラグインが使えなくなったとき（プロセスが終わった、通信が切れた）
+/// だけ。コマンドのエラーと、都度呼び出し（`oneshot`）の失敗は、その呼び出しだけの失敗である。
+pub fn disables_plugin(error: &CommandError, oneshot: bool) -> bool {
+    matches!(error, CommandError::Lost(_)) && !oneshot
 }
 
 /// コマンドをプラグインのプロセスに頼む。待つのは別のスレッドで、UI は止めない。
@@ -197,7 +201,7 @@ pub fn run(plugin: String, id: String, payload: Value) -> Task<Message> {
         Err(reason) => {
             return Task::done(Message::PluginCommandDone {
                 plugin,
-                result: Err(reason),
+                result: Err(CommandError::Lost(reason)),
             });
         }
     };
@@ -205,14 +209,14 @@ pub fn run(plugin: String, id: String, payload: Value) -> Task<Message> {
     std::thread::spawn(move || {
         let outcome = reply
             .recv()
-            .map_err(|_| "the plugin process stopped".to_string())
+            .map_err(|_| CommandError::Lost("the plugin process stopped".to_string()))
             .and_then(command_outcome);
         let _ = tx.send(outcome);
     });
     Task::perform(
         async move {
             done.await
-                .unwrap_or_else(|_| Err("the command was lost".into()))
+                .unwrap_or_else(|_| Err(CommandError::Lost("the command was lost".into())))
         },
         move |result| Message::PluginCommandDone { plugin, result },
     )
@@ -221,7 +225,6 @@ pub fn run(plugin: String, id: String, payload: Value) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmpv::Value as Mp;
 
     /// `plugin.sample.hello` を宣言し、`menu/view` に項目を 1 つ出すプラグインの宣言
     fn good() -> (Vec<String>, Vec<protocol::MenuItem>) {
@@ -232,7 +235,7 @@ mod tests {
                 order: 150,
                 label: "Hello".into(),
                 command: "plugin.sample.hello".into(),
-                args: Mp::Map(vec![(Mp::from("n"), Mp::from(1))]),
+                args: json!({"n": 1}),
             }],
         )
     }
@@ -276,16 +279,11 @@ mod tests {
     }
 
     #[test]
-    fn refuses_an_order_or_args_that_cannot_be_used() {
+    fn refuses_an_order_that_does_not_fit() {
         let (commands, mut items) = good();
         items[0].order = i64::from(i32::MAX) + 1;
-        let err = contribution_from_register("sample", commands.clone(), items).unwrap_err();
-        assert!(err.contains("order"), "{err}");
-
-        let (_, mut items) = good();
-        items[0].args = Mp::Binary(vec![1]);
         let err = contribution_from_register("sample", commands, items).unwrap_err();
-        assert!(err.contains("args"), "{err}");
+        assert!(err.contains("order"), "{err}");
     }
 
     #[test]
@@ -352,10 +350,33 @@ mod tests {
     #[test]
     fn a_failed_reply_is_a_failed_command() {
         assert_eq!(command_outcome(Ok(None)), Ok(()));
-        assert_eq!(command_outcome(Ok(Some(Mp::from(1)))), Ok(()));
-        assert_eq!(
-            command_outcome(Err("ValueError: bad".into())),
-            Err("ValueError: bad".to_string())
-        );
+        assert_eq!(command_outcome(Ok(Some(json!(1)))), Ok(()));
+        let error = CommandError::Rejected("ValueError: bad".into());
+        assert_eq!(command_outcome(Err(error.clone())), Err(error));
+    }
+
+    #[test]
+    fn only_a_lost_resident_plugin_is_disabled() {
+        let rejected = CommandError::Rejected("boom".into());
+        let lost = CommandError::Lost("the plugin process exited".into());
+        assert!(disables_plugin(&lost, false));
+        assert!(!disables_plugin(&rejected, false));
+        assert!(!disables_plugin(&lost, true));
+        assert!(!disables_plugin(&rejected, true));
+    }
+
+    #[test]
+    fn a_rejected_command_keeps_the_plugin_and_a_lost_one_disables_it() {
+        let mut app = crate::app::Yui::default();
+        let mut finish = |plugin: &str, error: CommandError| {
+            let _ = app.update(Message::PluginCommandDone {
+                plugin: plugin.into(),
+                result: Err(error),
+            });
+        };
+        finish("rejecting", CommandError::Rejected("boom".into()));
+        assert!(!is_failed("rejecting"));
+        finish("vanishing", CommandError::Lost("exited".into()));
+        assert_eq!(failure_reason("vanishing").as_deref(), Some("exited"));
     }
 }

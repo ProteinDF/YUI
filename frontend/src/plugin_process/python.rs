@@ -59,12 +59,19 @@ pub(crate) fn find_python() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin_process::child::ChildPlugin;
-    use crate::plugin_process::protocol::Message;
-    use rmpv::Value;
+    use crate::plugin_process::child::{
+        ChildPlugin, CommandError, CommandOutcome, InitializeError,
+    };
+    use crate::plugin_process::convert;
+    use crate::plugin_process::protocol::{
+        ApiInfo, ApiVersion, AppInfo, InitializeParams, PluginInfo,
+    };
+    use rmpv::Value as Mp;
+    use serde_json::{Value, json};
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -149,17 +156,53 @@ def register(app):
     app.add_menu_item("context/viewport", 100, "Target", "plugin.sample.target")
 "#;
 
-    /// ランナーでプラグインを起動する。`builtin` なら、`msgpack` の自前の実装を使わせる。
-    fn start(python: &str, scratch: &Scratch, source: &str, builtin: bool) -> ChildPlugin {
+    /// ランナーでプラグインを起動する（`initialize` はまだ送らない）
+    fn start(python: &str, scratch: &Scratch, source: &str) -> ChildPlugin {
         let folder = scratch.plugin(source);
-        let mut argv = command_for(python, &folder, "sample", "0.1.0");
-        if builtin {
-            argv.push("--builtin-msgpack".into());
-        }
-        ChildPlugin::spawn("sample", &argv, &folder, &scratch.log()).expect("the runner starts")
+        let argv = command_for(python, &folder, "sample", "0.1.0");
+        spawn(scratch, &folder, &argv)
     }
 
-    /// 自前の実装と、`msgpack` のパッケージ（あれば）の両方で確かめる
+    fn spawn(scratch: &Scratch, folder: &Path, argv: &[String]) -> ChildPlugin {
+        ChildPlugin::spawn(
+            "sample",
+            argv,
+            folder,
+            &scratch.log(),
+            Arc::new(crate::plugin_api::PluginApi::new("sample")),
+        )
+        .expect("the runner starts")
+    }
+
+    fn initialize_params() -> InitializeParams {
+        InitializeParams {
+            protocol_version: 1,
+            app: AppInfo {
+                name: "YUI".into(),
+                version: "0".into(),
+            },
+            api: ApiInfo {
+                version: ApiVersion::new(1, 0),
+                methods: vec!["rpc.discover".into()],
+            },
+            plugin: PluginInfo {
+                name: "sample".into(),
+            },
+        }
+    }
+
+    /// 起動して、`initialize` を済ませる
+    fn start_initialized(python: &str, scratch: &Scratch, source: &str) -> ChildPlugin {
+        let plugin = start(python, scratch, source);
+        let result = plugin.initialize(&initialize_params(), WAIT);
+        assert!(result.is_ok(), "{result:?} ({})", scratch.log_text());
+        plugin
+            .notify("initialized", json!({}))
+            .expect("initialized");
+        plugin
+    }
+
+    /// 自前の実装と、`msgpack` のパッケージ（あれば）の両方で確かめる（`oneshot` の入出力に使う）
     fn for_each_msgpack(test: impl Fn(&str, bool)) {
         let Some(python) = find_python() else {
             eprintln!("runner: skipped (no Python found)");
@@ -175,6 +218,18 @@ def register(app):
         }
     }
 
+    /// Python が見つかったときだけ試す
+    fn with_python(test: impl Fn(&str)) {
+        match find_python() {
+            Some(python) => test(&python),
+            None => eprintln!("runner: skipped (no Python found)"),
+        }
+    }
+
+    fn rejected(reason: &str) -> CommandOutcome {
+        Err(CommandError::Rejected(reason.to_string()))
+    }
+
     #[test]
     fn the_command_runs_the_runner_with_the_plugin_folder_name_and_version() {
         let argv = command_for("python3", Path::new("/p/sample"), "sample", "0.1.0");
@@ -184,117 +239,98 @@ def register(app):
     }
 
     #[test]
-    fn a_python_plugin_says_hello_and_registers_its_commands_and_items() {
-        for_each_msgpack(|python, builtin| {
+    fn a_python_plugin_answers_initialize_with_its_commands_and_items() {
+        with_python(|python| {
             let scratch = Scratch::new("register");
-            let plugin = start(python, &scratch, PLUGIN, builtin);
-            match plugin.recv_event(WAIT) {
-                Ok(Message::Hello {
-                    name,
-                    version,
-                    api_version,
-                }) => {
-                    assert_eq!(
-                        (name.as_str(), version.as_str(), api_version),
-                        ("sample", "0.1.0", 1)
-                    );
+            let plugin = start(python, &scratch, PLUGIN);
+            let result = plugin
+                .initialize(&initialize_params(), WAIT)
+                .unwrap_or_else(|e| panic!("{e:?} ({})", scratch.log_text()));
+            assert_eq!(
+                (result.name.as_str(), result.version.as_str()),
+                ("sample", "0.1.0")
+            );
+            assert_eq!(result.api_version, ApiVersion::new(1, 0));
+            let capabilities = result.capabilities;
+            assert_eq!(
+                capabilities.commands,
+                [
+                    "plugin.sample.echo",
+                    "plugin.sample.target",
+                    "plugin.sample.boom",
+                    "plugin.sample.unsendable"
+                ]
+            );
+            let items = capabilities.menu_items;
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].location, "menu/view");
+            assert_eq!(items[0].order, 500);
+            assert_eq!(items[0].label, "Echo");
+            assert_eq!(items[0].args, json!({"greeting": "hi"}));
+            // `args` を省いたときは、空の連想配列（今までと同じ）
+            assert_eq!(items[1].location, "context/viewport");
+            assert_eq!(items[1].args, json!({}));
+        });
+    }
+
+    #[test]
+    fn a_protocol_version_the_runner_does_not_speak_is_refused_with_an_error() {
+        with_python(|python| {
+            let scratch = Scratch::new("version");
+            let plugin = start(python, &scratch, PLUGIN);
+            let mut params = initialize_params();
+            params.protocol_version = 2;
+            match plugin.initialize(&params, WAIT) {
+                Err(InitializeError::Failed(reason)) => {
+                    assert!(reason.contains("protocolVersion"), "{reason}")
                 }
-                other => panic!("expected hello, got {other:?} ({})", scratch.log_text()),
+                other => panic!("expected a refusal, got {other:?}"),
             }
-            match plugin.recv_event(WAIT) {
-                Ok(Message::Register {
-                    commands,
-                    menu_items,
-                }) => {
-                    assert_eq!(
-                        commands,
-                        [
-                            "plugin.sample.echo",
-                            "plugin.sample.target",
-                            "plugin.sample.boom",
-                            "plugin.sample.unsendable"
-                        ]
-                    );
-                    assert_eq!(menu_items.len(), 2);
-                    assert_eq!(menu_items[0].location, "menu/view");
-                    assert_eq!(menu_items[0].order, 500);
-                    assert_eq!(menu_items[0].label, "Echo");
-                    assert_eq!(
-                        menu_items[0].args,
-                        Value::Map(vec![(Value::from("greeting"), Value::from("hi"))])
-                    );
-                    // `args` を省いたときは、空の連想配列（今までと同じ）
-                    assert_eq!(menu_items[1].location, "context/viewport");
-                    assert_eq!(menu_items[1].args, Value::Map(vec![]));
-                }
-                other => panic!("expected register, got {other:?} ({})", scratch.log_text()),
-            }
+            assert!(wait_until(|| !plugin.is_alive()), "{}", scratch.log_text());
         });
     }
 
     #[test]
     fn values_survive_the_trip_to_python_and_back() {
-        for_each_msgpack(|python, builtin| {
+        with_python(|python| {
             let scratch = Scratch::new("values");
-            let plugin = start(python, &scratch, PLUGIN, builtin);
-            let value = Value::Map(vec![
-                (Value::from("int"), Value::from(1)),
-                (Value::from("negative"), Value::from(-5)),
-                (Value::from("small_negative"), Value::from(-33)),
-                (Value::from("u16"), Value::from(40_000)),
-                (Value::from("u32"), Value::from(3_000_000_000u64)),
-                (Value::from("big"), Value::from(1_099_511_627_776i64)),
-                (Value::from("i64"), Value::from(-4_000_000_000i64)),
-                (Value::from("float"), Value::F64(2.5)),
-                (Value::from("true"), Value::Boolean(true)),
-                (Value::from("false"), Value::Boolean(false)),
-                (Value::from("nil"), Value::Nil),
-                (Value::from("text"), Value::from("日本語 and ascii")),
-                (Value::from("long_text"), Value::from("x".repeat(300))),
-                (Value::from("huge_text"), Value::from("y".repeat(70_000))),
-                (
-                    Value::from("list"),
-                    Value::Array((0..20).map(Value::from).collect()),
-                ),
-                (
-                    Value::from("nested"),
-                    Value::Array(vec![
-                        Value::from(1),
-                        Value::Nil,
-                        Value::Map(vec![(Value::from("k"), Value::Array(vec![]))]),
-                    ]),
-                ),
-                (
-                    Value::from("many_keys"),
-                    Value::Map(
-                        (0..20)
-                            .map(|i| (Value::from(format!("k{i}")), Value::from(i)))
-                            .collect(),
-                    ),
-                ),
-            ]);
-            let rx = plugin.invoke("plugin.sample.echo", Value::Nil, value.clone());
+            let plugin = start_initialized(python, &scratch, PLUGIN);
+            let value = json!({
+                "int": 1,
+                "negative": -5,
+                "u32": 3_000_000_000u64,
+                "big": 1_099_511_627_776i64,
+                "i64": -4_000_000_000i64,
+                "float": 2.5,
+                "true": true,
+                "false": false,
+                "nil": null,
+                "text": "日本語 and ascii",
+                "quote": "a \"quoted\" \\ back\nnew line\ttab",
+                "long_text": "x".repeat(300),
+                "huge_text": "y".repeat(70_000),
+                "list": (0..20).collect::<Vec<_>>(),
+                "nested": [1, null, {"k": []}],
+            });
+            let rx = plugin.invoke("plugin.sample.echo", Value::Null, value.clone());
             let outcome = rx.recv_timeout(WAIT).expect("an answer");
-            assert_eq!(outcome, Ok(Some(value)), "builtin={builtin}");
+            assert_eq!(outcome, Ok(Some(value)));
         });
     }
 
     #[test]
     fn the_target_reaches_the_command_and_print_goes_to_the_log_not_the_protocol() {
-        for_each_msgpack(|python, builtin| {
+        with_python(|python| {
             let scratch = Scratch::new("target");
-            let plugin = start(python, &scratch, PLUGIN, builtin);
-            let target = Value::Map(vec![
-                (Value::from("kind"), Value::from("atom")),
-                (Value::from("atom_id"), Value::from(12)),
-            ]);
-            let rx = plugin.invoke("plugin.sample.target", target, Value::Nil);
+            let plugin = start_initialized(python, &scratch, PLUGIN);
+            let target = json!({"kind": "atom", "atom_id": 12});
+            let rx = plugin.invoke("plugin.sample.target", target, Value::Null);
             // `print()` が通信を壊していれば、ここで結果が届かない
             assert_eq!(rx.recv_timeout(WAIT).expect("an answer"), Ok(None));
             assert!(
                 scratch
                     .log_text()
-                    .contains("sample: target={'kind': 'atom', 'atom_id': 12}"),
+                    .contains("sample: target={'atom_id': 12, 'kind': 'atom'}"),
                 "{}",
                 scratch.log_text()
             );
@@ -307,42 +343,124 @@ def register(app):
     }
 
     #[test]
-    fn an_exception_is_a_failed_result_with_its_reason_and_the_plugin_goes_on() {
-        for_each_msgpack(|python, builtin| {
+    fn an_exception_is_an_error_answer_with_its_reason_and_the_plugin_goes_on() {
+        with_python(|python| {
             let scratch = Scratch::new("boom");
-            let plugin = start(python, &scratch, PLUGIN, builtin);
-            let rx = plugin.invoke("plugin.sample.boom", Value::Nil, Value::Nil);
+            let plugin = start_initialized(python, &scratch, PLUGIN);
+            let rx = plugin.invoke("plugin.sample.boom", Value::Null, Value::Null);
             assert_eq!(
                 rx.recv_timeout(WAIT).expect("an answer"),
-                Err("ValueError: boom".to_string())
+                rejected("ValueError: boom")
             );
             // 失敗のあとも動く（失敗の扱いは YUI の側が決める）
-            let rx = plugin.invoke("plugin.sample.echo", Value::Nil, Value::from(7));
-            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(Some(Value::from(7))));
+            let rx = plugin.invoke("plugin.sample.echo", Value::Null, json!(7));
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(Some(json!(7))));
             // 知らないコマンド
-            let rx = plugin.invoke("plugin.sample.nope", Value::Nil, Value::Nil);
-            let reason = rx.recv_timeout(WAIT).unwrap().unwrap_err();
-            assert!(reason.contains("unknown command"), "{reason}");
+            let rx = plugin.invoke("plugin.sample.nope", Value::Null, Value::Null);
+            let error = rx.recv_timeout(WAIT).unwrap().unwrap_err();
+            assert!(error.reason().contains("unknown command"), "{error:?}");
             // 送れない値を返したときは、失敗の結果になる（通信は壊れない）
-            let rx = plugin.invoke("plugin.sample.unsendable", Value::Nil, Value::Nil);
-            let reason = rx.recv_timeout(WAIT).unwrap().unwrap_err();
-            assert!(reason.contains("cannot be sent"), "{reason}");
-            let rx = plugin.invoke("plugin.sample.echo", Value::Nil, Value::from(8));
-            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(Some(Value::from(8))));
+            let rx = plugin.invoke("plugin.sample.unsendable", Value::Null, Value::Null);
+            let error = rx.recv_timeout(WAIT).unwrap().unwrap_err();
+            assert!(error.reason().contains("cannot be sent"), "{error:?}");
+            let rx = plugin.invoke("plugin.sample.echo", Value::Null, json!(8));
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(Some(json!(8))));
+        });
+    }
+
+    /// JSON にはなるが YUI が読めない値を、ランナーが送らない（送ると、通信が切れてプラグインが無効になる）
+    #[test]
+    fn text_and_values_that_yui_cannot_read_do_not_break_the_connection() {
+        const SOURCE: &str = r#"
+def register(app):
+    def log(ctx, args):
+        app.log("name \udce9 end")
+        app.log("z" * (17 * 1024 * 1024))
+
+    def deep(ctx, args):
+        value = []
+        for _ in range(int(args)):
+            value = [value]
+        return value
+
+    def raise_text(ctx, args):
+        raise ValueError(args * 1024 * 1024 * 17 if args == "e" else "bad \udce9 name")
+
+    app.add_command("plugin.sample.log", log)
+    app.add_command("plugin.sample.surrogate", lambda ctx, args: {"k\udce9": ["\ud83d\ude00", "\udce9"]})
+    app.add_command("plugin.sample.large", lambda ctx, args: "x" * (16 * 1024 * 1024))
+    app.add_command("plugin.sample.deep", deep)
+    app.add_command("plugin.sample.number", lambda ctx, args: 10 ** 400)
+    app.add_command("plugin.sample.raise", raise_text)
+"#;
+        with_python(|python| {
+            let scratch = Scratch::new("unreadable");
+            let plugin = start_initialized(python, &scratch, SOURCE);
+            let run = |command: &str, args: Value| {
+                plugin
+                    .invoke(&format!("plugin.sample.{command}"), Value::Null, args)
+                    .recv_timeout(WAIT)
+                    .expect("an answer")
+            };
+            let refused = |outcome: CommandOutcome, text: &str| {
+                assert!(
+                    matches!(&outcome, Err(CommandError::Rejected(reason)) if reason.contains(text)),
+                    "{text}: {:.300}",
+                    format!("{outcome:?}")
+                );
+            };
+            assert_eq!(run("log", Value::Null), Ok(None));
+            assert!(scratch.log_text().contains("sample: name \u{fffd} end"));
+            assert_eq!(
+                run("surrogate", Value::Null),
+                Ok(Some(json!({"k\u{fffd}": ["\u{1f600}", "\u{fffd}"]})))
+            );
+            refused(run("large", Value::Null), "larger than");
+            assert!(run("deep", json!(50)).is_ok());
+            refused(run("deep", json!(5000)), "too deeply");
+            refused(run("number", Value::Null), "too large");
+            refused(run("raise", Value::Null), "bad \u{fffd} name");
+            refused(run("raise", json!("e")), "(cut)");
+            // 送れる最大の近くまで試した後も、同じプロセスが答える
+            assert!(plugin.is_alive());
         });
     }
 
     #[test]
-    fn a_failure_in_register_ends_the_process_and_is_written_to_the_log() {
-        for_each_msgpack(|python, builtin| {
+    fn a_method_the_runner_does_not_know_is_answered_with_method_not_found() {
+        with_python(|python| {
+            let scratch = Scratch::new("method");
+            let plugin = start_initialized(python, &scratch, PLUGIN);
+            // `command/execute` の名前を間違えた要求は、プラグイン側からは出せないので、
+            // `initialize` をもう一度送って確かめる
+            let again = plugin.initialize(&initialize_params(), WAIT);
+            match again {
+                Err(InitializeError::Failed(reason)) => {
+                    assert!(reason.contains("method not found"), "{reason}")
+                }
+                other => panic!("expected method not found, got {other:?}"),
+            }
+            // 動き続ける
+            let rx = plugin.invoke("plugin.sample.echo", Value::Null, json!(1));
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(Some(json!(1))));
+        });
+    }
+
+    #[test]
+    fn a_failure_in_register_is_an_error_answer_and_ends_the_process() {
+        with_python(|python| {
             let scratch = Scratch::new("bad-register");
             let plugin = start(
                 python,
                 &scratch,
                 "def register(app):\n    raise RuntimeError('cannot register')\n",
-                builtin,
             );
-            // `hello` も `register` も来ずに、プロセスが終わる
+            assert_eq!(
+                plugin.initialize(&initialize_params(), WAIT),
+                Err(InitializeError::Failed(
+                    "RuntimeError: cannot register".into()
+                ))
+            );
             assert!(wait_until(|| !plugin.is_alive()), "{}", scratch.log_text());
             assert!(
                 wait_until(|| scratch
@@ -356,9 +474,13 @@ def register(app):
 
     #[test]
     fn a_plugin_that_does_not_import_ends_the_process_too() {
-        for_each_msgpack(|python, builtin| {
+        with_python(|python| {
             let scratch = Scratch::new("syntax");
-            let plugin = start(python, &scratch, "def register(app:\n", builtin);
+            let plugin = start(python, &scratch, "def register(app:\n");
+            assert!(matches!(
+                plugin.initialize(&initialize_params(), WAIT),
+                Err(InitializeError::Failed(reason)) if reason.contains("SyntaxError")
+            ));
             assert!(wait_until(|| !plugin.is_alive()), "{}", scratch.log_text());
             assert!(
                 wait_until(|| scratch.log_text().contains("register failed: SyntaxError")),
@@ -369,26 +491,23 @@ def register(app):
     }
 
     #[test]
-    fn without_the_msgpack_package_the_runner_uses_its_own_implementation() {
-        let Some(python) = find_python() else {
-            eprintln!("runner: skipped (no Python found)");
-            return;
-        };
-        let scratch = Scratch::new("no-package");
-        let folder = scratch.plugin(PLUGIN);
-        // `-S` は site-packages を読まない。`msgpack` を入れてあっても、import に失敗する。
-        let mut argv = command_for(&python, &folder, "sample", "0.1.0");
-        argv.insert(1, "-S".into());
-        let plugin = ChildPlugin::spawn("sample", &argv, &folder, &scratch.log())
-            .expect("the runner starts");
-        assert!(
-            matches!(plugin.recv_event(WAIT), Ok(Message::Hello { .. })),
-            "{}",
-            scratch.log_text()
-        );
-        let value = Value::Map(vec![(Value::from("n"), Value::from(-70_000))]);
-        let rx = plugin.invoke("plugin.sample.echo", Value::Nil, value.clone());
-        assert_eq!(rx.recv_timeout(WAIT).expect("an answer"), Ok(Some(value)));
+    fn the_runner_needs_no_installed_package() {
+        with_python(|python| {
+            let scratch = Scratch::new("no-package");
+            let folder = scratch.plugin(PLUGIN);
+            // `-S` は site-packages を読まない。何か入れてあっても、import に失敗する。
+            let mut argv = command_for(python, &folder, "sample", "0.1.0");
+            argv.insert(1, "-S".into());
+            let plugin = spawn(&scratch, &folder, &argv);
+            assert!(
+                plugin.initialize(&initialize_params(), WAIT).is_ok(),
+                "{}",
+                scratch.log_text()
+            );
+            let value = json!({"n": -70_000});
+            let rx = plugin.invoke("plugin.sample.echo", Value::Null, value.clone());
+            assert_eq!(rx.recv_timeout(WAIT).expect("an answer"), Ok(Some(value)));
+        });
     }
 
     /// ランナーを `--oneshot` で動かす呼び出し方（`builtin` なら自前の msgpack を使わせる）
@@ -421,18 +540,15 @@ def register(app):
         for_each_msgpack(|python, builtin| {
             let scratch = Scratch::new("once");
             let plugin = oneshot_plugin(python, &scratch, PLUGIN, builtin);
-            let value = Value::Map(vec![
-                (Value::from("n"), Value::from(-70_000)),
-                (Value::from("text"), Value::from("日本語")),
-                (
-                    Value::from("list"),
-                    Value::Array(vec![Value::Nil, Value::F64(2.5)]),
-                ),
+            let value = Mp::Map(vec![
+                (Mp::from("n"), Mp::from(-70_000)),
+                (Mp::from("text"), Mp::from("日本語")),
+                (Mp::from("list"), Mp::Array(vec![Mp::Nil, Mp::F64(2.5)])),
             ]);
-            let rx = plugin.call("plugin.sample.echo", Value::Nil, value.clone());
+            let rx = plugin.call("plugin.sample.echo", Mp::Nil, value.clone());
             assert_eq!(
                 rx.recv_timeout(WAIT).expect("an answer"),
-                Ok(Some(value)),
+                Ok(Some(convert::to_json(&value).unwrap())),
                 "builtin={builtin}"
             );
         });
@@ -443,11 +559,11 @@ def register(app):
         for_each_msgpack(|python, builtin| {
             let scratch = Scratch::new("once-target");
             let plugin = oneshot_plugin(python, &scratch, PLUGIN, builtin);
-            let target = Value::Map(vec![
-                (Value::from("kind"), Value::from("atom")),
-                (Value::from("atom_id"), Value::from(12)),
+            let target = Mp::Map(vec![
+                (Mp::from("kind"), Mp::from("atom")),
+                (Mp::from("atom_id"), Mp::from(12)),
             ]);
-            let rx = plugin.call("plugin.sample.target", target, Value::Nil);
+            let rx = plugin.call("plugin.sample.target", target, Mp::Nil);
             assert_eq!(rx.recv_timeout(WAIT).expect("an answer"), Ok(None));
             let log = scratch.log_text();
             assert!(
@@ -463,17 +579,24 @@ def register(app):
         for_each_msgpack(|python, builtin| {
             let scratch = Scratch::new("once-fail");
             let plugin = oneshot_plugin(python, &scratch, PLUGIN, builtin);
-            let rx = plugin.call("plugin.sample.boom", Value::Nil, Value::Nil);
-            assert_eq!(
-                rx.recv_timeout(WAIT).unwrap(),
-                Err("ValueError: boom".to_string())
-            );
-            let rx = plugin.call("plugin.sample.nope", Value::Nil, Value::Nil);
-            let reason = rx.recv_timeout(WAIT).unwrap().unwrap_err();
+            let rx = plugin.call("plugin.sample.boom", Mp::Nil, Mp::Nil);
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), rejected("ValueError: boom"));
+            let rx = plugin.call("plugin.sample.nope", Mp::Nil, Mp::Nil);
+            let reason = rx
+                .recv_timeout(WAIT)
+                .unwrap()
+                .unwrap_err()
+                .reason()
+                .to_string();
             assert!(reason.contains("unknown command"), "{reason}");
             // 送れない値を返したときも、失敗の結果になる
-            let rx = plugin.call("plugin.sample.unsendable", Value::Nil, Value::Nil);
-            let reason = rx.recv_timeout(WAIT).unwrap().unwrap_err();
+            let rx = plugin.call("plugin.sample.unsendable", Mp::Nil, Mp::Nil);
+            let reason = rx
+                .recv_timeout(WAIT)
+                .unwrap()
+                .unwrap_err()
+                .reason()
+                .to_string();
             assert!(reason.contains("cannot be sent"), "{reason}");
         });
     }
@@ -488,8 +611,13 @@ def register(app):
                 "def register(app):\n    raise RuntimeError('cannot register')\n",
                 builtin,
             );
-            let rx = plugin.call("plugin.sample.echo", Value::Nil, Value::Nil);
-            let reason = rx.recv_timeout(WAIT).unwrap().unwrap_err();
+            let rx = plugin.call("plugin.sample.echo", Mp::Nil, Mp::Nil);
+            let reason = rx
+                .recv_timeout(WAIT)
+                .unwrap()
+                .unwrap_err()
+                .reason()
+                .to_string();
             assert!(
                 reason.contains("register failed: RuntimeError: cannot register"),
                 "{reason}"
@@ -501,8 +629,8 @@ def register(app):
     fn closing_the_standard_input_ends_the_runner() {
         for_each_msgpack(|python, builtin| {
             let scratch = Scratch::new("stop");
-            let plugin = start(python, &scratch, PLUGIN, builtin);
-            plugin.recv_event(WAIT).expect("hello");
+            let _ = builtin;
+            let plugin = start_initialized(python, &scratch, PLUGIN);
             let started = Instant::now();
             plugin.shutdown(WAIT);
             assert!(started.elapsed() < Duration::from_secs(5));

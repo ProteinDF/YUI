@@ -435,6 +435,19 @@ impl Yui {
         };
     }
 
+    /// 構造と選択を入れる（ほかのモジュールのテスト用）
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn set_structure_for_test(
+        &mut self,
+        state: yui_core::state::AppState,
+        model_atom_ranges: Vec<yui_core::atom_group::ModelAtomRange>,
+        selection: std::collections::BTreeSet<u32>,
+    ) {
+        self.state = state;
+        self.model_atom_ranges = model_atom_ranges;
+        self.selection = selection;
+    }
+
     /// `atom_group` が更新された際に、モデルごとの原子ID範囲キャッシュを同期する
     pub(super) fn update_model_atom_ranges(&mut self) {
         // 構造が入れ替わるときに呼ばれる。フレームの出どころが変わるので、再生は止め、開いていた軌跡は閉じる
@@ -1276,6 +1289,8 @@ impl Yui {
                 },
             ));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        subs.push(crate::plugin_api::subscription());
         iced::Subscription::batch(subs)
     }
 

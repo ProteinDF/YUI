@@ -30,6 +30,8 @@ mod project_tree_pane;
 mod plugins;
 // プラグインのメニューとコマンド（6k-iii）。読み込んだプラグインの項目を、アプリの受け口に入れる
 #[cfg(not(target_arch = "wasm32"))]
+mod plugin_api;
+#[cfg(not(target_arch = "wasm32"))]
 mod plugin_menu;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_process;

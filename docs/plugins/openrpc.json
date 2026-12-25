@@ -1,0 +1,81 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "YUI plugin API",
+    "version": "1.0",
+    "description": "The methods that YUI answers when a plugin sends them (JSON-RPC 2.0, one message per line on the plugin's standard input and output). The methods that a plugin answers (initialize, command/execute) are described in plugin-protocol.md. The structure file is described in plugin-protocol.md, \"The structure file\"."
+  },
+  "methods": [
+    {
+      "name": "rpc.discover",
+      "summary": "Returns this document, which describes the API that this YUI answers.",
+      "params": [],
+      "result": {
+        "name": "document",
+        "description": "This OpenRPC document.",
+        "schema": { "type": "object" }
+      },
+      "errors": [
+        { "code": -32602, "message": "Invalid params: this method takes no params." }
+      ]
+    },
+    {
+      "name": "structure/get",
+      "summary": "Writes the structure that is shown now to a file and returns its path.",
+      "description": "The active model; with a trajectory, the coordinates of the current frame. The file is in the yui.structure format (one msgpack map of columns). It is in a temporary folder that belongs to the plugin process: a file requested while a command runs is deleted when the response arrives that leaves no command running, and a file requested when no command runs is deleted when eight newer ones have been requested in that way, or when the process stops. Read the file at once, in a command before you answer command/execute; you may delete it after reading it, and do not write in that folder.",
+      "params": [],
+      "result": {
+        "name": "structure",
+        "description": "null when no structure is loaded.",
+        "schema": { "$ref": "#/components/schemas/StructureInfo" }
+      },
+      "errors": [
+        { "code": -32602, "message": "Invalid params: this method takes no params." },
+        { "code": -32603, "message": "Internal error: the file cannot be written, or the app did not answer in time." }
+      ]
+    },
+    {
+      "name": "selection/get",
+      "summary": "Returns the atoms that are selected now.",
+      "description": "The ids are those of the atoms in the structure file of structure/get (the active model only).",
+      "params": [],
+      "result": {
+        "name": "selection",
+        "schema": { "$ref": "#/components/schemas/Selection" }
+      },
+      "errors": [
+        { "code": -32602, "message": "Invalid params: this method takes no params." },
+        { "code": -32603, "message": "Internal error: the app did not answer in time." }
+      ]
+    }
+  ],
+  "components": {
+    "schemas": {
+      "StructureInfo": {
+        "oneOf": [
+          { "type": "null" },
+          {
+            "type": "object",
+            "required": ["path", "atomCount", "bondCount"],
+            "properties": {
+              "path": { "type": "string", "description": "The structure file (format yui.structure, format_version 1)." },
+              "atomCount": { "type": "integer", "minimum": 0 },
+              "bondCount": { "type": "integer", "minimum": 0 }
+            }
+          }
+        ]
+      },
+      "Selection": {
+        "type": "object",
+        "required": ["atoms"],
+        "properties": {
+          "atoms": {
+            "type": "array",
+            "description": "Atom ids in ascending order; empty when nothing is selected.",
+            "items": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    }
+  }
+}
