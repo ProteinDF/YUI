@@ -87,6 +87,16 @@ Adds a menu item that runs a command you registered with `add_command`.
 
 Plugin items are always enabled and never checked.
 
+### Reading the app
+
+`app.api_info()` returns a copy of `{"api": ..., "app": ...}` from `initialize`, and `app.has(method)` checks `api.methods`. Both can be used in `register`.
+
+Inside a command, `app.structure()` returns `None` if no structure is loaded, otherwise a `Structure` with `model` (string or `None`), `atoms` and `bonds` (dictionaries of lists). Atom columns are `id`, `name`, `element`, `x`, `y`, `z`, `residue_name`, `residue_index`, `chain`; bond columns are `a`, `b`, `order`. `app.selection()` returns a list of selected atom IDs, empty if none are selected. See [the structure format](plugin-protocol.md#the-structure-file).
+
+The runner reads the file automatically. API errors raise `app.YuiError`, an `Exception` with `code` and `message`; unreadable or invalid structure files use code `-32603`. These two request methods work only on the command execution thread while the command is running; elsewhere (including `register`, module import, other threads and after return) they raise `RuntimeError` without sending a request. They work the same in `resident` and `on_demand`. The runner does not require `numpy`; plugins can convert the lists themselves. See `examples/plugins/selection-info/`.
+
+When YUI ends, `app.*` raises an exception that is not an `Exception`; after the connection stops, `app.log` writes to standard error and returns instead. Do not swallow the exception with a bare `except:` or `except BaseException:`. The process is forcibly terminated if it has not exited about two seconds after stopping, whether the exception was swallowed or cleanup takes too long (for example, a slow `finally`, an `atexit` handler, or a thread that never ends). Unflushed output is lost.
+
 ## The ctx argument
 
 `func(ctx, args)` receives two arguments:
@@ -170,4 +180,3 @@ Copy the folder to `<config>/yui/plugins/hello-yui/`, enable it, restart YUI, an
 
 - Installing plugins with `pip` or entry points. Plugins are folders for now.
 - Enabled or checked state computed by Python for a menu item.
-- Reading the app's data (the structure, the selection) through the `app` object. The plugin API already answers it to a plugin that speaks the protocol itself (see [plugin-protocol.md](plugin-protocol.md)); functions for Python packages are planned.

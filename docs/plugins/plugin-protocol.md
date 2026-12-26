@@ -102,7 +102,7 @@ None of them takes `params`. A method that YUI does not know gets `-32601`; `par
 
 ### The structure file
 
-`structure/get` writes a file for you. It is one [msgpack](https://msgpack.org) map (no length in front), so you need a msgpack library to read it. The data is in columns, which keeps a big structure (about 58,000 atoms) small and turns directly into arrays (for example `numpy`):
+`structure/get` writes a file for you. It is one [msgpack](https://msgpack.org) map (no length in front). A raw protocol client needs a reader; the Python runner reads it automatically without requiring a package. The data is in columns, which keeps a big structure (about 58,000 atoms) small and turns directly into arrays (for example `numpy`):
 
 - `format`: `"yui.structure"`, and `format_version`: `1`. Adding a key keeps the version; removing a key or changing its meaning raises it. Ignore keys that you do not know.
 - `model`: the name of the active model, or nil.

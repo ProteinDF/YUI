@@ -320,6 +320,11 @@ Use this checklist to interactively verify the features added up to version `202
 
 ---
 
+### 5.16 Python plugin reading API
+
+- [ ] Copy `examples/plugins/selection-info/` to the plugins folder, enable it and restart the native app. Choose View → Selection info without a structure, then load a structure and choose it with no selection and with atoms selected.
+  - **Expected result:** `plugin.log` reports no structure, then the total atom count, selection count and selected element counts respectively. This has not yet been checked in a real window.
+
 ## Not testable yet (known limitations)
 
 The following items are not yet available or are known limitations in version `2026.10.1`:

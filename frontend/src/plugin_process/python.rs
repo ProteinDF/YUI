@@ -112,6 +112,120 @@ mod tests {
         condition()
     }
 
+    #[cfg(unix)]
+    struct RawRunner {
+        child: std::process::Child,
+        input: Option<std::process::ChildStdin>,
+        output: Option<std::io::BufReader<std::process::ChildStdout>>,
+    }
+
+    #[cfg(unix)]
+    impl RawRunner {
+        fn start(python: &str, folder: &Path) -> Self {
+            use std::process::Stdio;
+
+            let argv = command_for(python, folder, "sample", "0.1.0");
+            let mut child = Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(folder)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = child.stdin.take();
+            let output = child.stdout.take().map(std::io::BufReader::new);
+            let mut runner = Self {
+                child,
+                input,
+                output,
+            };
+            runner.send(json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
+                "params":{"protocolVersion":1, "app":{"name":"YUI","version":"0"},
+                    "api":{"version":"1.0","methods":["selection/get"]}}}));
+            assert_eq!(runner.read()["id"], 1);
+            runner
+        }
+
+        fn send(&mut self, value: Value) {
+            use std::io::Write;
+
+            let input = self.input.as_mut().unwrap();
+            writeln!(input, "{value}").unwrap();
+            input.flush().unwrap();
+        }
+
+        fn execute(&mut self, args: Value) {
+            self.send(json!({"jsonrpc":"2.0", "id":2, "method":"command/execute",
+                "params":{"command":"plugin.sample.run","args":args}}));
+        }
+
+        fn read(&mut self) -> Value {
+            use std::io::BufRead;
+            use std::sync::mpsc;
+
+            let mut output = self.output.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut line = String::new();
+                let result = output.read_line(&mut line);
+                let _ = tx.send((result, line, output));
+            });
+            let (result, line, output) = rx.recv_timeout(WAIT).expect("runner output timeout");
+            self.output = Some(output);
+            assert!(result.unwrap() > 0, "runner output closed");
+            serde_json::from_str(&line).expect("JSON message")
+        }
+
+        fn wait(&mut self) -> std::process::ExitStatus {
+            assert!(
+                wait_until(|| self.child.try_wait().unwrap().is_some()),
+                "runner did not exit"
+            );
+            self.child.wait().unwrap()
+        }
+
+        fn assert_no_output(&mut self) {
+            use std::io::Read;
+            use std::sync::mpsc;
+
+            let mut output = self.output.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut remaining = String::new();
+                let result = output.read_to_string(&mut remaining);
+                let _ = tx.send((result, remaining));
+            });
+            let (result, remaining) = rx.recv_timeout(WAIT).expect("runner output did not close");
+            result.unwrap();
+            assert_eq!(remaining, "");
+        }
+
+        fn stderr(&mut self) -> String {
+            use std::io::Read;
+            use std::sync::mpsc;
+
+            let mut stderr = self.child.stderr.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut text = String::new();
+                let result = stderr.read_to_string(&mut text);
+                let _ = tx.send((result, text));
+            });
+            let (result, text) = rx.recv_timeout(WAIT).expect("stderr did not close");
+            result.unwrap();
+            text
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RawRunner {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
     const PLUGIN: &str = r#"
 def register(app):
     def echo(ctx, args):
@@ -473,6 +587,215 @@ def register(app):
         });
     }
 
+    #[test]
+    fn plugin_modules_named_copy_and_threading_do_not_break_the_runner() {
+        with_python(|python| {
+            let scratch = Scratch::new("shadowed-modules");
+            let folder = scratch.plugin(
+                r#"
+def register(app):
+    assert app.api_info()["app"]["name"] == "YUI"
+    app.add_command("plugin.sample.info", lambda ctx, args: app.api_info())
+"#,
+            );
+            // 先に読まれても失敗しないが、deepcopy の import は失敗する。
+            fs::write(folder.join("copy.py"), "X = 1\n").unwrap();
+            fs::write(
+                folder.join("threading.py"),
+                "raise RuntimeError('shadowed module')\n",
+            )
+            .unwrap();
+            let argv = command_for(python, &folder, "sample", "0.1.0");
+            let plugin = spawn(&scratch, &folder, &argv);
+            assert!(
+                plugin.initialize(&initialize_params(), WAIT).is_ok(),
+                "{}",
+                scratch.log_text()
+            );
+            let result = plugin
+                .invoke("plugin.sample.info", Value::Null, Value::Null)
+                .recv_timeout(WAIT)
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(result["app"]["name"], "YUI");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_log_does_not_interrupt_finally_after_eof() {
+        const SOURCE: &str = r#"
+def register(app):
+    def run(ctx, args):
+        try:
+            app.selection()
+        finally:
+            app.log("cleanup")
+            with open(args, "w") as marker:
+                marker.write("done")
+    app.add_command("plugin.sample.run", run)
+"#;
+        with_python(|python| {
+            for close_stderr in [false, true] {
+                let scratch = Scratch::new("cleanup");
+                let folder = scratch.plugin(SOURCE);
+                let marker = scratch.0.join("done");
+                let mut runner = RawRunner::start(python, &folder);
+                runner.execute(json!(marker));
+                assert_eq!(runner.read()["method"], "selection/get");
+                if close_stderr {
+                    drop(runner.child.stderr.take());
+                }
+                drop(runner.input.take());
+                let status = runner.wait();
+                if !close_stderr {
+                    assert!(status.success());
+                }
+                runner.assert_no_output();
+                assert_eq!(fs::read_to_string(marker).unwrap(), "done");
+                if !close_stderr {
+                    assert!(runner.stderr().contains("cleanup"));
+                }
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn print_and_traceback_reach_stderr_before_the_command_finishes() {
+        const SOURCE: &str = r#"
+import traceback
+
+def register(app):
+    def run(ctx, args):
+        print("print marker")
+        try:
+            raise ValueError("traceback marker")
+        except ValueError:
+            traceback.print_exc()
+        app.selection()
+    app.add_command("plugin.sample.run", run)
+"#;
+        with_python(|python| {
+            use std::io::{BufRead, BufReader};
+            use std::sync::mpsc;
+
+            let scratch = Scratch::new("line-buffering");
+            let folder = scratch.plugin(SOURCE);
+            let mut runner = RawRunner::start(python, &folder);
+            let stderr = runner.child.stderr.take().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut seen_print = false;
+                let mut seen_traceback = false;
+                for line in BufReader::new(stderr).lines() {
+                    let Ok(line) = line else { break };
+                    seen_print |= line.contains("print marker");
+                    seen_traceback |= line.contains("ValueError: traceback marker");
+                    if seen_print && seen_traceback {
+                        let _ = tx.send(());
+                        break;
+                    }
+                }
+            });
+            runner.execute(Value::Null);
+            assert_eq!(runner.read()["method"], "selection/get");
+            rx.recv_timeout(WAIT).expect("stderr was not flushed");
+            drop(runner.input.take());
+            assert!(runner.wait().success());
+            runner.assert_no_output();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_stdout_stops_without_an_exception_the_command_can_catch() {
+        const SOURCE: &str = r#"
+import time
+
+def register(app):
+    def run(ctx, args):
+        try:
+            # 並列起動時に読み口が一時的に残っても、閉じるまで再試行する。
+            for _ in range(500):
+                app.log("test")
+                time.sleep(0.01)
+        except Exception:
+            with open(args, "w") as marker:
+                marker.write("caught")
+    app.add_command("plugin.sample.run", run)
+"#;
+        with_python(|python| {
+            let scratch = Scratch::new("broken-stdout");
+            let folder = scratch.plugin(SOURCE);
+            let marker = scratch.0.join("caught");
+            let mut runner = RawRunner::start(python, &folder);
+            drop(runner.output.take());
+            runner.execute(json!(marker));
+            assert_eq!(runner.wait().code(), Some(1));
+            assert!(!marker.exists());
+            assert!(runner.stderr().contains("cannot write to YUI"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swallowed_stop_on_eof_is_forcibly_terminated() {
+        const SOURCE: &str = r#"
+def register(app):
+    def run(ctx, args):
+        while True:
+            try:
+                app.selection()
+            except BaseException:
+                pass
+    app.add_command("plugin.sample.run", run)
+"#;
+        with_python(|python| {
+            let scratch = Scratch::new("swallowed-eof");
+            let folder = scratch.plugin(SOURCE);
+            let mut runner = RawRunner::start(python, &folder);
+            runner.execute(Value::Null);
+            assert_eq!(runner.read()["method"], "selection/get");
+            let started = Instant::now();
+            drop(runner.input.take());
+            assert!(runner.wait().success());
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            runner.assert_no_output();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swallowed_stop_with_closed_output_and_error_is_forcibly_terminated() {
+        const SOURCE: &str = r#"
+def register(app):
+    def run(ctx, args):
+        with open(args, "w") as marker:
+            marker.write("started")
+        while True:
+            try:
+                app.log("test")
+            except:
+                pass
+    app.add_command("plugin.sample.run", run)
+"#;
+        with_python(|python| {
+            let scratch = Scratch::new("swallowed-write");
+            let folder = scratch.plugin(SOURCE);
+            let marker = scratch.0.join("started");
+            let mut runner = RawRunner::start(python, &folder);
+            drop(runner.output.take());
+            drop(runner.child.stderr.take());
+            let started = Instant::now();
+            runner.execute(json!(marker));
+            assert_eq!(runner.wait().code(), Some(1));
+            assert!(started.elapsed() >= Duration::from_secs(1));
+            assert_eq!(fs::read_to_string(marker).unwrap(), "started");
+        });
+    }
+
     /// 構造のファイルを読むための、ランナーの自前の msgpack の読み取り（Python の API（フェーズ 6k-x）で使う）
     #[test]
     fn the_built_in_msgpack_reader_reads_what_yui_writes() {
@@ -517,6 +840,336 @@ def register(app):
             let started = Instant::now();
             plugin.shutdown(WAIT);
             assert!(started.elapsed() < Duration::from_secs(5));
+        });
+    }
+
+    #[test]
+    fn runner_fits_the_windows_command_line() {
+        assert!(RUNNER.len() < 24_000);
+        assert!(RUNNER.encode_utf16().count() < 24_000);
+    }
+
+    #[test]
+    fn reading_api_handles_responses_and_defers_commands() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, ChildStdin, Stdio};
+        use std::sync::mpsc::{self, Receiver};
+
+        struct Runner {
+            child: Child,
+            input: Option<ChildStdin>,
+            messages: Receiver<Value>,
+        }
+        impl Runner {
+            fn send(&mut self, value: Value) {
+                let input = self.input.as_mut().unwrap();
+                writeln!(input, "{value}").unwrap();
+                input.flush().unwrap();
+            }
+            fn send_raw(&mut self, line: &str) {
+                let input = self.input.as_mut().unwrap();
+                writeln!(input, "{line}").unwrap();
+                input.flush().unwrap();
+            }
+            fn read(&self) -> Value {
+                self.messages.recv_timeout(WAIT).expect("runner message")
+            }
+        }
+        impl Drop for Runner {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+        const SOURCE: &str = r#"
+import threading
+
+def register(app):
+    info = app.api_info()
+    info["api"]["methods"].clear()
+    assert app.has("structure/get") and not app.has("missing")
+    assert app.api_info()["app"]["name"] == "YUI"
+    try:
+        app.selection()
+        raise AssertionError("register accepted a request")
+    except RuntimeError:
+        pass
+
+    saved = []
+    def run(ctx, args):
+        if args == "outside":
+            saved.append(lambda: app.selection())
+            result = []
+            def other_thread():
+                try:
+                    app.structure()
+                except RuntimeError:
+                    result.append("thread refused")
+            t = threading.Thread(target=other_thread)
+            t.start()
+            t.join(5)
+            assert not t.is_alive()
+            return result
+        if args == "later":
+            try:
+                # A callback running on another thread after its command returned.
+                result = []
+                def call():
+                    try:
+                        saved[0]()
+                    except RuntimeError:
+                        result.append("refused")
+                t = threading.Thread(target=call)
+                t.start()
+                t.join(5)
+                assert not t.is_alive()
+                return result
+            finally:
+                saved.clear()
+        if args == "selection":
+            return app.selection()
+        if args == "structure":
+            value = app.structure()
+            return None if value is None else [value.model, value.atoms, value.bonds]
+        if args == "error":
+            try:
+                app.selection()
+            except app.YuiError as e:
+                return [e.code, e.message, str(e)]
+        if args == "bad-structure":
+            try:
+                app.structure()
+            except app.YuiError as e:
+                return [e.code, e.message]
+        if args == "eof":
+            try:
+                app.selection()
+            except Exception:
+                return "caught"
+        if args == "eof-retry":
+            try:
+                app.selection()
+            except BaseException:
+                try:
+                    app.selection()
+                except BaseException:
+                    return "swallowed"
+    app.add_command("plugin.sample.run", run)
+"#;
+        with_python(|python| {
+            let scratch = Scratch::new("api");
+            let folder = scratch.plugin(SOURCE);
+            let argv = command_for(python, &folder, "sample", "0.1.0");
+            let start_runner = || {
+                let mut child = Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let input = child.stdin.take();
+                let stdout = child.stdout.take().unwrap();
+                let (tx, messages) = mpsc::channel();
+                thread::spawn(move || {
+                    for line in BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(value) = serde_json::from_str(&line) else {
+                            break;
+                        };
+                        if tx.send(value).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut runner = Runner {
+                    child,
+                    input,
+                    messages,
+                };
+                runner.send(json!({"jsonrpc":"2.0", "id":1, "method":"initialize",
+                    "params":{"protocolVersion":1, "app":{"name":"YUI","version":"0"},
+                        "api":{"version":"1.0","methods":["structure/get","selection/get"]}}}));
+                assert_eq!(runner.read()["id"], 1);
+                runner
+            };
+            let mut runner = start_runner();
+            let execute = |id, args| {
+                json!({"jsonrpc":"2.0","id":id,
+                    "method":"command/execute","params":{"command":"plugin.sample.run","args":args}})
+            };
+            runner.send(execute(2, "outside"));
+            assert_eq!(runner.read()["result"], json!(["thread refused"]));
+            runner.send(execute(3, "later"));
+            assert_eq!(runner.read()["result"], json!(["refused"]));
+
+            for atoms in [json!([2, 5]), json!([])] {
+                runner.send(execute(4, "selection"));
+                let request = runner.read();
+                assert_eq!(request["method"], "selection/get");
+                runner.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"atoms":atoms}}));
+                assert_eq!(runner.read()["result"], atoms);
+            }
+            for result in [json!(null), json!([]), json!({}), json!({"atoms":"bad"})] {
+                runner.send(execute(4, "error"));
+                let request = runner.read();
+                runner.send(json!({"jsonrpc":"2.0","id":request["id"],"result":result}));
+                let answer = runner.read();
+                assert_eq!(answer["result"][0], -32603);
+                assert!(answer["result"][1].as_str().unwrap().contains("selection"));
+            }
+            let atoms = json!({"id":[1,2],"name":["N","CA"],"element":["N","C"],
+                "x":[1.0,2.0],"y":[0.0,0.0],"z":[0.0,0.0],
+                "residue_name":["ALA","ALA"],"residue_index":[1,1],"chain":["A","A"],
+                "future_column":["first","second"]});
+            let bonds = json!({"a":[1],"b":[2],"order":[1.0],"future_column":[true]});
+            let structure = json!({"format":"yui.structure","format_version":1,
+                "model":"model_1","atoms":atoms,"bonds":bonds,"future":true});
+            let path = scratch.0.join("structure.msgpack");
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &rmpv::ext::to_value(&structure).unwrap())
+                .unwrap();
+            fs::write(&path, bytes).unwrap();
+            runner.send(execute(5, "structure"));
+            let request = runner.read();
+            assert_eq!(request["method"], "structure/get");
+            runner.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"path":path}}));
+            assert_eq!(runner.read()["result"], json!(["model_1", atoms, bonds]));
+            runner.send(execute(6, "structure"));
+            let request = runner.read();
+            runner.send(json!({"jsonrpc":"2.0","id":request["id"],"result":null}));
+            assert!(runner.read()["result"].is_null());
+            for (file, bytes) in [
+                ("missing", None),
+                ("corrupt", Some(vec![0xc1])),
+                (
+                    "format",
+                    Some({
+                        let mut data = structure.clone();
+                        data["format"] = json!("other");
+                        let mut bytes = Vec::new();
+                        rmpv::encode::write_value(&mut bytes, &rmpv::ext::to_value(data).unwrap())
+                            .unwrap();
+                        bytes
+                    }),
+                ),
+                (
+                    "version",
+                    Some({
+                        let mut data = structure.clone();
+                        data["format_version"] = json!(2);
+                        let mut bytes = Vec::new();
+                        rmpv::encode::write_value(&mut bytes, &rmpv::ext::to_value(data).unwrap())
+                            .unwrap();
+                        bytes
+                    }),
+                ),
+            ] {
+                let path = scratch.0.join(file);
+                if let Some(bytes) = bytes {
+                    fs::write(&path, bytes).unwrap();
+                }
+                runner.send(execute(60, "bad-structure"));
+                let request = runner.read();
+                runner.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"path":path}}));
+                let answer = runner.read();
+                assert_eq!(answer["result"][0], -32603);
+                assert!(answer["result"][1].as_str().unwrap().contains("structure"));
+            }
+            runner.send(execute(7, "error"));
+            let request = runner.read();
+            runner.send(json!({"jsonrpc":"2.0","id":99999,"result":{}}));
+            runner.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"missing"}}));
+            assert_eq!(
+                runner.read()["result"],
+                json!([-32601, "missing", "-32601: missing"])
+            );
+            runner.send(execute(8, "error"));
+            runner.read();
+            runner.send(
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"bad line"}}),
+            );
+            assert_eq!(
+                runner.read()["result"],
+                json!([-32700, "bad line", "-32700: bad line"])
+            );
+
+            runner.send(execute(9, "selection"));
+            let request = runner.read();
+            runner.send(execute(10, "selection"));
+            runner.send(execute(11, "selection"));
+            runner.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"atoms":[1]}}));
+            assert_eq!(runner.read()["id"], 9);
+            for id in [10, 11] {
+                let request = runner.read();
+                assert_eq!(request["method"], "selection/get");
+                runner.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"atoms":[id]}}));
+                assert_eq!(runner.read()["id"], id);
+            }
+            runner.send(execute(12, "eof"));
+            assert_eq!(runner.read()["method"], "selection/get");
+            drop(runner.input.take());
+            assert_eq!(
+                runner.messages.recv_timeout(WAIT),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+            assert!(wait_until(|| runner.child.try_wait().unwrap().is_some()));
+            assert!(runner.child.wait().unwrap().success());
+
+            let mut runner = start_runner();
+            runner.send(execute(13, "eof-retry"));
+            assert_eq!(runner.read()["method"], "selection/get");
+            drop(runner.input.take());
+            assert_eq!(
+                runner.messages.recv_timeout(WAIT),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+            assert!(wait_until(|| runner.child.try_wait().unwrap().is_some()));
+            assert!(runner.child.wait().unwrap().success());
+
+            let mut runner = start_runner();
+            runner.send(execute(13, "eof"));
+            assert_eq!(runner.read()["method"], "selection/get");
+            runner.send_raw("not JSON");
+            assert!(wait_until(|| runner.child.try_wait().unwrap().is_some()));
+            assert_eq!(runner.child.wait().unwrap().code(), Some(1));
+        });
+    }
+
+    #[test]
+    fn a_request_after_the_command_returns_is_refused_on_the_same_thread() {
+        with_python(|python| {
+            let scratch = Scratch::new("after-command");
+            let runner = scratch.0.join("runner.py");
+            fs::write(&runner, RUNNER).unwrap();
+            let script = r#"
+import io, runpy, sys
+r = runpy.run_path(sys.argv[1], run_name="runner")
+channel = r["_Channel"](io.StringIO(), io.StringIO())
+app = r["_App"](channel)
+app.add_command("test", lambda ctx, args: None)
+r["_execute"](app, channel, {"id": 1, "params": {"command": "test"}})
+before = channel._out.getvalue()
+try:
+    app.selection()
+except RuntimeError:
+    assert channel._out.getvalue() == before
+else:
+    raise AssertionError("request accepted after command")
+"#;
+            let mut child = Command::new(python)
+                .args(["-S", "-c", script])
+                .arg(&runner)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            if !wait_until(|| child.try_wait().unwrap().is_some()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("runner did not exit");
+            }
+            assert!(child.wait().unwrap().success());
         });
     }
 }

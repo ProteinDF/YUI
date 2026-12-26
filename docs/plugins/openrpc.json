@@ -3,7 +3,7 @@
   "info": {
     "title": "YUI plugin API",
     "version": "1.0",
-    "description": "The methods that YUI answers when a plugin sends them (JSON-RPC 2.0, one message per line on the plugin's standard input and output). The methods that a plugin answers (initialize, command/execute) are described in plugin-protocol.md. The structure file is described in plugin-protocol.md, \"The structure file\"."
+    "description": "The methods that YUI answers when a plugin sends them (JSON-RPC 2.0, one message per line on the plugin's standard input and output). The methods that a plugin answers (initialize, command/execute) are described in plugin-protocol.md. The structure file is described in plugin-protocol.md, \"The structure file\". Python packages can use the runner's app.structure() and app.selection() inside a command; see plugin-authoring.md."
   },
   "methods": [
     {

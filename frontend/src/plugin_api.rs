@@ -843,6 +843,70 @@ mod tests {
         };
         let scratch = PrivateDir::create("on-demand-api").unwrap();
         let calls = Arc::new(Calls::default());
+        if let Some(python) = crate::plugin_process::python::find_python() {
+            use crate::plugin_process::on_demand::OnDemandPlugin;
+            use crate::plugin_process::python::command_for;
+
+            let folder = scratch.path().join("python-api");
+            fs::create_dir(&folder).unwrap();
+            fs::write(
+                folder.join("__init__.py"),
+                r#"
+def register(app):
+    def look(ctx, args):
+        structure = app.structure()
+        return [structure.model, structure.atoms, structure.bonds, app.selection()]
+    app.add_command("plugin.python-api.look", look)
+"#,
+            )
+            .unwrap();
+            let mut command = command_for(&python, &folder, "python-api", "0.1.0");
+            command.insert(1, "-S".into());
+            let launch = test_launch(scratch.path(), "python-api", &command);
+            let resident = launch.spawn().unwrap();
+            launch.initialize(&resident).unwrap();
+            launch.confirm(&resident).unwrap();
+            let on_demand = OnDemandPlugin::new(launch, calls.clone());
+            for rx in [
+                resident.invoke("plugin.python-api.look", Value::Null, Value::Null),
+                on_demand.call("plugin.python-api.look", Value::Null, Value::Null),
+            ] {
+                let result = run_app(&mut || rx.try_recv().ok().map(|o| o.unwrap().unwrap()));
+                assert!(result[1]["id"].as_array().unwrap().len() > 5);
+                assert_eq!(result[1]["name"][0], "N");
+                assert_eq!(result[1]["element"][0], "N");
+                assert!(result[2]["a"].is_array());
+                assert_eq!(result[3], json!([2, 5]));
+            }
+            resident.shutdown(Duration::from_secs(2));
+            assert!(calls.wait_until_idle(WAIT));
+
+            let example = scratch.path().join("selection-info");
+            fs::create_dir(&example).unwrap();
+            fs::write(
+                example.join("__init__.py"),
+                include_str!("../../examples/plugins/selection-info/__init__.py"),
+            )
+            .unwrap();
+            let command = command_for(&python, &example, "selection-info", "0.1.0");
+            let launch = test_launch(scratch.path(), "selection-info", &command);
+            let plugin = launch.spawn().unwrap();
+            launch.initialize(&plugin).unwrap();
+            launch.confirm(&plugin).unwrap();
+            let rx = plugin.invoke("plugin.selection-info.show", Value::Null, Value::Null);
+            run_app(&mut || {
+                rx.try_recv().ok().map(|o| {
+                    o.unwrap();
+                    Value::Null
+                })
+            });
+            run_app(&mut || {
+                let log = fs::read_to_string(scratch.path().join("plugin.log")).unwrap_or_default();
+                log.contains("selection-info: Atoms: 18; selected: 2; C: 2")
+                    .then_some(Value::Null)
+            });
+            plugin.shutdown(Duration::from_secs(2));
+        }
         let plugin = test_plugin(scratch.path(), "od-api", "", &calls);
 
         let rx = plugin.call("plugin.od-api.look", Value::Null, Value::Null);

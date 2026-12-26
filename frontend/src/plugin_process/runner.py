@@ -9,11 +9,11 @@ newline). YUI sends the request `initialize` first; the runner then imports the 
 (`<folder>/__init__.py`), calls `register(app)`, and answers with the plugin's name, version, the lowest API version
 it needs (`apiVersion`) and its `capabilities` (`commands`, `menuItems`). YUI then sends the notification
 `initialized`, and later the request `command/execute` (`command`, `target`, `args`). The runner sends the
-notification `log/message` (`message`) for `app.log`.
+notification `log/message` (`message`) for `app.log`. Commands can read the structure and selection through the API.
 
-The plugin author's API is the same as before: `register(app)`, `app.log(message)`,
-`app.add_command(id, func)`, `app.add_menu_item(location, order, label, command, args=None)`, and
-`func(ctx, args)` with `ctx.target`.
+The plugin author's API provides `register(app)`, `app.log(message)`, `app.add_command(id, func)`,
+`app.add_menu_item(location, order, label, command, args=None)`, `func(ctx, args)` with `ctx.target`,
+and the read-only methods `app.api_info()`, `app.has()`, `app.structure()` and `app.selection()`.
 
 The runner does not know the plugin's lifetime (`mode` in `plugin.yaml`). For `resident` it runs while YUI runs; for
 `on_demand` YUI starts it for each command, sends `initialize` and one `command/execute`, and closes the standard input
@@ -26,13 +26,16 @@ The real standard output is kept for the protocol only. `print()` and anything e
 writes to the standard output goes to the standard error, which YUI writes to `plugin.log`.
 """
 
+import _thread
 import importlib.util
 import json
 import os
 import signal
 import struct
 import sys
+import time
 import traceback
+from collections import deque
 
 # The version of the message rules (`protocolVersion` of `initialize`).
 PROTOCOL_VERSION = 1
@@ -162,6 +165,26 @@ MAX_NUMBER = 10 ** 308
 MAX_TEXT = 256 * 1024
 
 
+class _Stop(BaseException):
+    def __init__(self, status, message=""):
+        self.status = status
+        self.message = message
+
+
+class YuiError(Exception):
+    def __init__(self, code, message):
+        self.code = code
+        self.message = message
+        super().__init__("%s: %s" % (code, message))
+
+
+class Structure:
+    def __init__(self, model, atoms, bonds):
+        self.model = model
+        self.atoms = atoms
+        self.bonds = bonds
+
+
 def _check(value, depth=0):
     """ValueError when the value is JSON that YUI cannot read."""
     if depth > MAX_DEPTH:
@@ -193,9 +216,18 @@ class _Channel:
     def __init__(self, stream_in, stream_out):
         self._in = stream_in
         self._out = stream_out
+        self.pending = deque()
+        self.stopped = None
+
+    def stop(self, status, message=""):
+        self.stopped = (status, message)
+        _thread.start_new_thread(_force_exit, (status,))
+        raise _Stop(status, message)
 
     def send(self, message):
         """Write one message. ValueError, TypeError or RecursionError, with nothing written, when YUI could not read it."""
+        if self.stopped is not None:
+            raise _Stop(*self.stopped)
         message = dict(message)
         message["jsonrpc"] = "2.0"
         _check(message)
@@ -203,8 +235,11 @@ class _Channel:
         line = _without_surrogates(json.dumps(message, ensure_ascii=False, allow_nan=False)) + "\n"
         if len(line.encode("utf-8")) > MAX_MESSAGE_BYTES:
             raise ValueError("the message is larger than %d bytes" % MAX_MESSAGE_BYTES)
-        self._out.write(line)
-        self._out.flush()
+        try:
+            self._out.write(line)
+            self._out.flush()
+        except (OSError, ValueError) as e:
+            self.stop(1, "cannot write to YUI: %s" % e)
 
     def notify(self, method, params):
         self.send({"method": method, "params": params})
@@ -217,8 +252,20 @@ class _Channel:
 
     def receive(self):
         """The next message (a dict), or None when YUI closed the standard input."""
+        if self.stopped is not None:
+            raise _Stop(*self.stopped)
+        if self.pending:
+            return self.pending.popleft()
+        return self.read()
+
+    def read(self):
+        if self.stopped is not None:
+            raise _Stop(*self.stopped)
         while True:
-            line = self._in.readline(MAX_MESSAGE_BYTES + 1)
+            try:
+                line = self._in.readline(MAX_MESSAGE_BYTES + 1)
+            except (OSError, UnicodeError) as e:
+                self.stop(1, "cannot read from YUI: %s" % e)
             if line == "":
                 return None
             if len(line) > MAX_MESSAGE_BYTES:
@@ -239,13 +286,95 @@ class _Channel:
 # The plugin side.
 # ---------------------------------------------------------------------------
 
+def _force_exit(status):
+    time.sleep(2)
+    os._exit(status)
+
+
 class _App:
+    YuiError = YuiError
+
     def __init__(self, channel):
         self._channel = channel
         self.commands = {}
         self.items = []
+        self._info = {"api": None, "app": None}
+        self._command_thread = None
+        self._next_id = 0
+
+    def api_info(self):
+        return json.loads(json.dumps(self._info))
+
+    def has(self, method):
+        api = self._info["api"]
+        return isinstance(api, dict) and method in api.get("methods", [])
+
+    def _request(self, method):
+        if self._command_thread != _thread.get_ident():
+            raise RuntimeError(
+                "Call app.structure() and app.selection() only inside a command function, "
+                "from the thread executing that command"
+            )
+        channel = self._channel
+        if channel.stopped is not None:
+            raise _Stop(*channel.stopped)
+        self._next_id += 1
+        request_id = self._next_id
+        channel.send({"id": request_id, "method": method})
+        while True:
+            try:
+                message = channel.read()
+            except (ValueError, RecursionError) as e:
+                channel.stop(1, "protocol error: %s" % e)
+            if message is None:
+                channel.stop(0)
+            if "method" in message:
+                channel.pending.append(message)
+                continue
+            response_id = message.get("id")
+            if response_id != request_id and not (response_id is None and "error" in message):
+                continue
+            if "error" in message:
+                error = message["error"]
+                if not isinstance(error, dict) or not isinstance(error.get("code"), int) or not isinstance(error.get("message"), str):
+                    channel.stop(1, "protocol error: invalid error response")
+                raise YuiError(error["code"], error["message"])
+            if "result" not in message:
+                channel.stop(1, "protocol error: invalid response")
+            return message["result"]
+
+    def structure(self):
+        result = self._request("structure/get")
+        if result is None:
+            return None
+        try:
+            path = result["path"]
+            with open(path, "rb") as source:
+                data = _choose_unpackb()(source.read())
+            if not isinstance(data, dict) or data.get("format") != "yui.structure":
+                raise ValueError("invalid structure format")
+            if type(data.get("format_version")) is not int or data["format_version"] != 1:
+                raise ValueError("unsupported structure format_version")
+            model, atoms, bonds = data["model"], data["atoms"], data["bonds"]
+            if not isinstance(atoms, dict) or not isinstance(bonds, dict):
+                raise ValueError("invalid structure columns")
+            return Structure(model, atoms, bonds)
+        except Exception as e:
+            raise YuiError(INTERNAL_ERROR, "cannot read structure: %s: %s" % (type(e).__name__, e))
+
+    def selection(self):
+        result = self._request("selection/get")
+        if not isinstance(result, dict) or not isinstance(result.get("atoms"), list):
+            raise YuiError(INTERNAL_ERROR, "invalid selection result")
+        return result["atoms"]
 
     def log(self, message):
+        if self._channel.stopped is not None:
+            try:
+                sys.stderr.write(str(message) + "\n")
+            except (OSError, ValueError):
+                pass
+            return
         self._channel.notify("log/message", {"message": _shorten(str(message))})
 
     def add_command(self, command_id, func):
@@ -295,7 +424,11 @@ def _execute(app, channel, request):
         return
     args = params.get("args")
     try:
-        value = func(_Context(params.get("target")), {} if args is None else args)
+        app._command_thread = _thread.get_ident()
+        try:
+            value = func(_Context(params.get("target")), {} if args is None else args)
+        finally:
+            app._command_thread = None
     except Exception as e:
         traceback.print_exc()
         channel.fail(request_id, PLUGIN_ERROR, "%s: %s" % (type(e).__name__, e))
@@ -319,6 +452,7 @@ def _initialize(app, channel, request, folder, name, version):
         channel.fail(request_id, INVALID_PARAMS,
                      "protocolVersion %r is not supported (this runner speaks %d)" % (wanted, PROTOCOL_VERSION))
         return False
+    app._info = json.loads(json.dumps({"api": params.get("api"), "app": params.get("app")}))
     try:
         module = _load(folder, name)
         module.register(app)
@@ -354,6 +488,10 @@ def main(argv):
     stream_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
     os.dup2(2, 1)
     sys.stdout = sys.stderr
+    try:
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     sys.stdin = open(os.devnull, "r")
 
     channel = _Channel(stream_in, stream_out)
@@ -369,7 +507,7 @@ def main(argv):
             return 0
         method = message.get("method")
         if method is None:
-            continue  # a response: this runner sends no requests yet
+            continue  # an unsolicited response
         if "id" not in message:
             continue  # a notification (`initialized`): nothing to do
         if message["id"] is None:
@@ -386,4 +524,12 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    try:
+        sys.exit(main(sys.argv))
+    except _Stop as e:
+        if e.message:
+            try:
+                sys.stderr.write(e.message + "\n")
+            except (OSError, ValueError):
+                pass
+        sys.exit(e.status)

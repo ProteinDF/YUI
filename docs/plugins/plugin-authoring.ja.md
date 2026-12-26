@@ -65,7 +65,7 @@ plugins:
 
 ## app オブジェクト
 
-`register(app)` は、起動のときに 1 回呼ばれます。`app` オブジェクトには、次のメソッドがあります。
+`register(app)` は、各プロセスで 1 回呼ばれます。起動時、または `on_demand` では呼び出しごとです。`app` オブジェクトには、次のメソッドがあります。
 
 ### `app.log(message)`
 
@@ -86,6 +86,16 @@ plugins:
 - `args`: 省略できる。JSON で書ける値（辞書、リスト、文字列、数、真偽値、`None`）。コマンドには `args` として渡される。
 
 プラグインの項目は、常に押せて、チェックは付かない。
+
+### アプリのデータを読む
+
+`app.api_info()` は `initialize` の `{"api": ..., "app": ...}` のコピーを返し、`app.has(method)` は `api.methods` にメソッドがあるか調べます。どちらも `register` で使えます。
+
+コマンド内で、`app.structure()` は構造がなければ `None`、あれば `model`（文字列または `None`）、`atoms`、`bonds`（リストの辞書）を持つ `Structure` を返します。原子の列は `id`、`name`、`element`、`x`、`y`、`z`、`residue_name`、`residue_index`、`chain`、結合の列は `a`、`b`、`order` です。`app.selection()` は選択した原子 ID のリストを返し、選択がなければ空です。[構造の形式](plugin-protocol.ja.md)も参照してください。
+
+ファイルはランナーが自動で読みます。API のエラーは `code` と `message` を持つ `Exception` の派生 `app.YuiError` になり、構造ファイルを読めない・壊れている場合はコード `-32603` です。要求を送るこの 2 メソッドは、コマンドの実行中にそのスレッドからのみ使えます。それ以外（`register`、モジュールの読み込み中、別スレッド、コマンド終了後）では要求を送らず `RuntimeError` になります。`resident` と `on_demand` で同じです。ランナーに `numpy` は不要です。使うプラグイン自身でリストを変換してください。例は `examples/plugins/selection-info/` です。
+
+YUI が終了すると、`app.*` は `Exception` ではない例外を投げます。ただし通信停止後の `app.log` は標準エラーに書いて戻ります。素の `except:` や `except BaseException:` で例外を握りつぶさないでください。例外を握りつぶした場合だけでなく、停止後の後始末に時間がかかる場合（遅い `finally`、`atexit` ハンドラー、終わらないスレッドなど）も、停止から約 2 秒後にプロセスがまだ終了していなければ強制終了されます。未書き出しの出力は失われます。
 
 ## ctx 引数
 
@@ -170,4 +180,3 @@ def register(app):
 
 - `pip` やエントリポイントによるプラグインの導入。今はフォルダーだけです。
 - メニューの項目の、Python で計算する有効・チェックの状態。
-- `app` オブジェクトからの、アプリのデータ（構造、選択）の読み取り。プロトコルを直接話すプラグインには、プラグイン API が既に答えます（[plugin-protocol.ja.md](plugin-protocol.ja.md) を参照）。Python のパッケージ用の関数は、計画中です。
