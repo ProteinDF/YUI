@@ -6,6 +6,8 @@
 
 「結 (YUI)」は、タンパク質超並列大規模量子化学計算ソフトウェア（ProteinDF/QCLObot）の計算結果および分子構造を、Webブラウザおよびネイティブ環境で高速に可視化・制御・共有するためのデータ駆動型マルチモーダルプラットフォームです。詳細な設計は [`architecture.ja.md`](./architecture.ja.md)、段階的な実装計画は [`ROADMAP.ja.md`](./ROADMAP.ja.md)、現状の機能を実際に試す手順は [`TESTING.ja.md`](./TESTING.ja.md) を参照してください。
 
+ネイティブ版の Python プラグインは、現在の構造と選択を読めます。[プラグインの手引き](docs/plugins/plugin-authoring.ja.md)と `examples/plugins/selection-info/` を参照してください。この API は実際のウィンドウではまだ確認していません。
+
 ---
 
 ## 🎯 コア哲学 & ターゲット
