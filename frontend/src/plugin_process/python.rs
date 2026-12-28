@@ -51,6 +51,7 @@ mod tests {
     use crate::plugin_process::child::{
         ChildPlugin, CommandError, CommandOutcome, InitializeError,
     };
+    use crate::plugin_process::on_demand::{Calls, OnDemandPlugin, test_launch};
     use crate::plugin_process::protocol::{
         ApiInfo, ApiVersion, AppInfo, InitializeParams, PluginInfo,
     };
@@ -506,6 +507,53 @@ def register(app):
             assert!(out.status.success(), "{errors}");
             let read: Value = serde_json::from_slice(&out.stdout).expect("JSON");
             assert_eq!(read, value);
+        });
+    }
+
+    /// コマンドが `stdin` を指定せずに起動した子プロセスは、空の入力を読む（YUI の連絡を受け取らない）
+    #[test]
+    fn a_child_process_of_a_command_does_not_read_the_messages_of_yui() {
+        const SOURCE: &str = r#"
+import subprocess
+import sys
+
+def register(app):
+    def read(ctx, args):
+        code = "import sys; sys.stdout.write(sys.stdin.read())"
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        with open(args, "w") as marker:
+            marker.write("started")
+        try:
+            # 入力が終わらなければ、ここで時間切れになる
+            return child.communicate(timeout=5)[0].decode("utf-8")
+        finally:
+            child.kill()
+            child.wait()
+
+    app.add_command("plugin.sample.read", read)
+    app.add_command("plugin.sample.echo", lambda ctx, args: args)
+"#;
+        with_python(|python| {
+            let scratch = Scratch::new("child-stdin");
+            let marker = scratch.0.join("started");
+            let plugin = start_initialized(python, &scratch, SOURCE);
+            let first = plugin.invoke("plugin.sample.read", Value::Null, json!(marker));
+            assert!(wait_until(|| marker.exists()), "{}", scratch.log_text());
+            // 子が動いている間に送った要求も、ランナーに届く
+            let next = plugin.invoke("plugin.sample.echo", Value::Null, json!(7));
+            assert_eq!(first.recv_timeout(WAIT).unwrap(), Ok(Some(json!(""))));
+            assert_eq!(next.recv_timeout(WAIT).unwrap(), Ok(Some(json!(7))));
+            plugin.shutdown(WAIT);
+
+            // `on_demand` は、答えが届くまで標準入力を閉じない
+            let folder = scratch.plugin(SOURCE);
+            let command = command_for(python, &folder, "sample", "0.1.0");
+            let launch = test_launch(&scratch.0, "sample", &command);
+            let calls = Arc::new(Calls::default());
+            let on_demand = OnDemandPlugin::new(launch, calls.clone());
+            let rx = on_demand.call("plugin.sample.read", Value::Null, json!(marker));
+            assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(Some(json!(""))));
+            assert!(calls.wait_until_idle(WAIT));
         });
     }
 

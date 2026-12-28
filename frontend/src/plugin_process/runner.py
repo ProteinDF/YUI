@@ -352,6 +352,12 @@ def main(argv):
     # Keep the real standard input and output for the protocol only.
     stream_out = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
     stream_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
+    # A child process inherits fd 0, so point it at the null device: a child that reads its standard input must not take
+    # the messages of YUI. On Windows the copy of a standard stream made by `os.dup` is inheritable, so turn that off.
+    os.set_inheritable(stream_in.fileno(), False)
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     sys.stdin = open(os.devnull, "r")
