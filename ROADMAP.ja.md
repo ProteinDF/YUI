@@ -163,16 +163,16 @@ fast-forwardになる）。6e-iは対象外（既に`develop`へマージ済み�
 - **フェーズ6j-iii (完了) — 招待と乱用の制限。** 期限つきで取り消せる Editor / Viewer の秘密のための `POST/GET /api/invites` と `DELETE /api/invites/{id}`（開いている接続は、取り消しですぐ、期限切れは期限の時刻に閉じる）、`scripts/yui-invite.py`、接続元ごとの締め出し（60 秒の間に 10 回失敗すると、60 秒の 429）。アプリには、招待を作り、一覧し、取り消す **File → Share Session...** がある。
 
 ### フェーズ6k — Python プラグイン（進行中: プラグイン API）
-`architecture.ja.md` 6.4節に設計した: プロジェクトの外の開発者が Python で機能を足す。YUI が起動する別のプロセスで動かす（標準入出力で JSON-RPC 2.0 のメッセージをやり取りする。ブラウザー版には当面プラグインはない）。ネイティブ版では完了（6k-i から 6k-viii）。まだ: `pip` / entry points、`numpy` などの外部パッケージ、Log Viewer での `plugin.log` の自動表示。
+`architecture.ja.md` 6.4節に設計した: プロジェクトの外の開発者が Python で機能を足す。YUI が起動する別のプロセスで動かす（標準入出力で JSON-RPC 2.0 のメッセージをやり取りする。ブラウザー版には当面プラグインはない）。ネイティブ版では完了（6k-i から 6k-ix）。まだ: `pip` / entry points、`numpy` などの外部パッケージ、Log Viewer での `plugin.log` の自動表示。
 - **フェーズ6k-i — 組み込みの Python の基盤（完了。6k-v で置き換えた）。** 最初の版は、アプリの中で CPython を動かした（`frontend` の feature `python`、UI スレッドとチャネルでつながる Python のスレッド）。これは削除した。Python コンソール（フェーズ6h-i）は、別に決める必要がある（6.4節）。
 - **フェーズ6k-ii — プラグインの読み込み（完了。失敗はステータスバーと `plugin.log` に出す。Log Viewer にはまだ出さない）。** `plugin.yaml` と `register(app)` を置く `<config>/yui/plugins/<name>/`、`api_version` の確認、`settings.yaml` の `plugins.enabled`（有効にするまで動かさない）、失敗のステータスバーと Log Viewer への表示。この段階の前に、`pip` / entry points にも対応するかを決める。
 - **フェーズ6k-iii — メニューとコマンド（完了）。** 8.7節の受け口を使う `add_command`（識別子は `plugin.<name>.` の下）と `add_menu_item`。右クリックの対象をコマンドに渡す。
 - **フェーズ6k-iv — プラグインの一覧と、プラグインを書く人のための文書（完了）。** アプリのプラグインの一覧（有効・無効、版、状態）、プラグインの書き方の手引き（英語と日本語）、公開 API の一覧、`api_version` の決まり、例のプラグイン。
 - **フェーズ6k-v — プラグインを別のプロセスで動かす（`resident` は完了）。** メッセージのプロトコル（長さ付きの msgpack）、YUI が起動・終了する子プロセス、何も入れなくてよい Python のランナー（`msgpack` のパッケージがあればそれを使う）、`settings.yaml` の `plugins.python`、`plugin.yaml` の `mode` と `command`。`--features python` は要らなくなった。
-- **フェーズ6k-vi — `oneshot` の方式（完了）。** コマンドを呼ぶたびに新しいプロセスを起動する。メニュー項目とコマンドは `plugin.yaml` に書く（`menu_items`、`commands`）。入力と出力は msgpack のファイル（`{input}`、`{output}`）。Python のパッケージは、ランナーで `register(app)` のまま書ける。1 回の失敗でプラグインは外さない。Python 以外の言語向けのプロトコルの手引き（`docs/plugins/plugin-protocol.ja.md`）と、例（`examples/protocol/raw-python`）。
+- **フェーズ6k-vi — `oneshot` の方式（完了。リリースせずに 6k-ix で置き換えた）。** コマンドを呼ぶたびに新しいプロセスを起動する。メニュー項目とコマンドは `plugin.yaml` に書く（`menu_items`、`commands`）。入力と出力は msgpack のファイル（`{input}`、`{output}`）。Python のパッケージは、ランナーで `register(app)` のまま書ける。1 回の失敗でプラグインは外さない。Python 以外の言語向けのプロトコルの手引き（`docs/plugins/plugin-protocol.ja.md`）と、例（`examples/protocol/raw-python`）。
 - **フェーズ6k-vii — JSON-RPC 2.0 プロトコル（`resident` のプラグインは完了。ランナー、プロトコルの手引き、`docs/plugins/openrpc.json` も移行済み。単体テストで確認。実際のウィンドウではまだ）。** リリースの前に最初の msgpack プロトコルを置き換え、LSP と MCP に従う: 標準入出力で 1 行に 1 つの JSON-RPC 2.0 メッセージ、プロトコルと API の版（`major.minor`）および能力を交換する `initialize`、`command/execute`、`log/message`、JSON-RPC のエラーコード、OpenRPC による API の記述（`docs/plugins/openrpc.json`、`rpc.discover`）、ランナーとプロトコルの手引きの移行。`architecture.ja.md` 6.4節を参照。
 - **フェーズ6k-viii — プラグイン API、読む操作（完了。アプリ側は更新ループで答える。更新の関数を通す単体テストで確認）。** アプリの更新ループで答える `structure/get`（`yui.structure` の形式のファイル。原子と結合を列で持つ）と `selection/get`。大きなデータは一時ファイルで渡す。
-- **フェーズ6k-ix — `on_demand` の寿命（設計済み）。** リリースの前に `oneshot` を置き換える。呼び出しごとに新しいプロセスを起動し、`resident` と同じプロトコルと API で話す。`{input}` / `{output}` のファイルは廃止し、`mode: oneshot` は `plugin.yaml` の誤りにする。
+- **フェーズ6k-ix — `on_demand` の寿命（完了。自動テストで確認。実際のウィンドウではまだ）。** リリースの前に `oneshot` を置き換える。呼び出しごとに新しいプロセスを起動し、`resident` と同じプロトコル、API、ランナーで話す。`{input}` / `{output}` のファイルは廃止し、`mode: oneshot` は `plugin.yaml` の誤りにする。YUI を終えるとき、プロセスが終わるのを最大 2 秒待つ。
 - **フェーズ6k-x — 読むための Python の API（設計済み）。** ランナーの `app.structure()`、`app.selection()`、`app.api_info()`、`app.has()`、例のプラグイン、プラグインを書く人のための手引き（英語と日本語）。
 
 ### フェーズ6l — グラフと 3D 表示の連動（進行中）

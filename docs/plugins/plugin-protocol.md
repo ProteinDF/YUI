@@ -12,10 +12,10 @@ This page is for writing a plugin in a language other than Python, or a Python p
 
 YUI starts your program as a child process and talks to it over the standard input and the standard output of that process, in [JSON-RPC 2.0](https://www.jsonrpc.org/specification), one message per line. This is the form that LSP and MCP use. You need a JSON library for your language (most languages have one) and nothing else.
 
-There are two modes, chosen by `mode` in `plugin.yaml`:
+There are two modes, chosen by `mode` in `plugin.yaml`. The messages and the plugin API are the same for both:
 
-- `resident` (the default): your program starts when YUI starts and keeps running. It tells YUI what it offers when YUI sends `initialize`, and answers the commands YUI sends. It may also ask YUI for data (the plugin API). This page describes this mode first.
-- `oneshot`: your program is started anew for each command call and talks through two files. It cannot use the plugin API. See "The oneshot mode". It is replaced by `on_demand`, which uses the protocol of this page, before the first release.
+- `resident` (the default): your program starts when YUI starts and keeps running. It tells YUI what it offers when YUI sends `initialize`, and answers the commands YUI sends. It may also ask YUI for data (the plugin API).
+- `on_demand`: your program is started anew for each command call and stopped after its answer. See "The on_demand mode" for the few differences.
 
 ## Starting the process
 
@@ -31,7 +31,7 @@ command: [python3, plugin.py]
 - The working directory is the plugin folder. A program name without a directory (`python3`) is searched in the `PATH`; a relative path with a directory (`bin/run`) is taken from the plugin folder.
 - The standard output is for the protocol only. Do not print anything else there.
 - Whatever you write to the standard error is appended to `plugin.log` in the plugins folder, one line at a time, as `<name>: <line>`. Use it for debug output. When your program ends before it has answered `initialize`, the last line is shown as the reason.
-- Within five seconds of the start you must answer the request `initialize` (see below). Otherwise the plugin fails.
+- Within five seconds of the start you must answer the request `initialize` (see below). Otherwise the plugin (in the `on_demand` mode, that call) fails.
 
 ## Messages
 
@@ -47,7 +47,7 @@ Each side chooses its own request ids. Method names use `/` between their parts 
 
 The error codes are those of JSON-RPC: `-32700` parse error, `-32600` invalid request, `-32601` method not found, `-32602` invalid params, `-32603` internal error. The range `-32000` to `-32099` is for errors that the answering side defines. Use it for your own errors (for example, `-32000` for a command that fails). YUI defines none in its answers now; one that it defines later will be listed in [openrpc.json](openrpc.json).
 
-A line that is not JSON, or not a JSON-RPC 2.0 message, is a protocol error: YUI answers with an error (`id` null, code `-32700` or `-32600`), writes it to `plugin.log` and stops reading from the plugin. The plugin then fails: at once if it has not answered `initialize` yet, otherwise at its next command. A request that YUI does not know gets the error `-32601`; do the same for requests you do not know.
+A line that is not JSON, or not a JSON-RPC 2.0 message, is a protocol error: YUI answers with an error (`id` null, code `-32700` or `-32600`), writes it to `plugin.log` and stops reading from the plugin. The plugin then fails: at once if it has not answered `initialize` yet, otherwise at its next command. In the `on_demand` mode, that call fails. A request that YUI does not know gets the error `-32601`; do the same for requests you do not know.
 
 ## initialize (YUI to plugin)
 
@@ -113,32 +113,37 @@ YUI writes the file in a temporary folder that belongs to your process and never
 
 ## Stopping
 
-When YUI quits, it closes the standard input of your program. End your program when you read the end of the input (a read that returns no data). YUI waits a short time and then stops the process if it is still running. YUI also stops the process when the plugin fails.
+When YUI quits, and in the `on_demand` mode also after each answer, it closes the standard input of your program. End your program when you read the end of the input (a read that returns no data). YUI waits a short time (about half a second) and then stops the process if it is still running. YUI also stops the process when the plugin fails.
 
-## The oneshot mode
+When your program ends, YUI reads what it had already written and then treats the connection as ended, within about a second, even if another process that your program started still holds the standard output. Such a process cannot answer in place of your program, and YUI does not stop it.
 
-With `mode: oneshot` there is no `initialize` or long-running process. The menu items are written in `plugin.yaml` (`menu_items`, and `commands` for commands that have no item), and `command` must contain `{input}` and `{output}`:
+## The on_demand mode
+
+With `mode: on_demand`, no process runs until a command is called. The menu must exist before that, so the menu items are written in `plugin.yaml` (`menu_items`, and `commands` for commands that have no item). They follow the rules of `capabilities` in `initialize`:
 
 ```yaml
 name: say-once
 version: 0.1.0
 api_version: 1
-mode: oneshot
-command: [./run, "{input}", "{output}"]
+mode: on_demand
+command: [./run]
 menu_items:
   - {location: menu/view, order: 500, label: "Say once", command: plugin.say-once.say, args: {greeting: hi}}
 ```
 
-For each call YUI creates a fresh temporary folder that only the user can open, writes the input file there, replaces `{input}` and `{output}` in the arguments by the two paths, runs the program, reads the output file and deletes the folder. Both files are one msgpack map, with no length in front:
+For each call YUI starts your program and sends `initialize`, `initialized` and one `command/execute`, answers your requests, and closes the standard input when your response to `command/execute` has arrived. A program written for `resident` works unchanged:
 
-- Input: `v`, `command`, `target`, `args` (the same as in `command/execute`).
-- Output: `v`, `ok`, `error`, `result` (`ok` is true or false, `error` is the reason when `ok` is false).
+- YUI checks `name` and `apiVersion` in your answer to `initialize` and ignores `capabilities`.
+- Every call has a new process, also while another call runs. Nothing is kept from an earlier call.
+- The five seconds for `initialize` apply to every call. `command/execute` has no time limit.
+- Any failure (the program does not start, `initialize` fails, an `error` answer, the process ends, the connection breaks) fails only that call; the plugin is not disabled. When the process ends before it answers, the last line of the standard error is part of the reason.
+- The files of `structure/get` are deleted when your response arrives, and the folder when the process has ended.
 
-A call fails when `ok` is false, or when the program exits with a non-zero status (the reason is then the `error` of the output file, or the last line of the standard error). A program that exits with status 0 and writes no output file succeeds. What the program writes to the standard output or the standard error goes to `plugin.log`. One failed call does not disable the plugin. A call has no time limit; the processes still running are stopped when YUI quits.
+The earlier `mode: oneshot`, which passed files through `{input}` and `{output}` in `command`, was never released and is refused.
 
 ## Example
 
-`examples/protocol/raw-python/plugin.py` is a complete resident plugin that speaks the protocol directly (it needs nothing but the Python standard library). The core of it:
+`examples/protocol/raw-python/plugin.py` is a complete `resident` plugin that speaks the protocol directly (it needs nothing but the Python standard library). The core of it:
 
 ```python
 def send(message):

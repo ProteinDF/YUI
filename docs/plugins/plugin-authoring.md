@@ -10,7 +10,7 @@ A YUI plugin adds commands and menu items to the native desktop app. A plugin is
 
 ## How a plugin runs
 
-YUI starts each enabled plugin as its own process and talks to it over the standard input and output of that process. A plugin that crashes or hangs cannot stop YUI.
+YUI runs each enabled plugin in its own process (when YUI starts, or for each command; see `mode` below) and talks to it over the standard input and output of that process. A plugin that crashes or hangs cannot stop YUI.
 
 - A plugin with an `__init__.py` and no `command` in its `plugin.yaml` is a Python package. YUI runs it with a runner that it ships, using the Python named by `plugins.python` in `settings.yaml` (a path or a command name), or `python3` on the `PATH` (`python` on Windows) when that is not set. Python 3.8 or later is needed.
 - Nothing else has to be installed: the runner speaks JSON with the standard library only. Packages installed in the chosen Python (for example `numpy`) can be imported by the plugin.
@@ -46,9 +46,9 @@ Each plugin is one folder under the plugins folder of your configuration folder:
 | `description` | no | One line shown in the plugin list. |
 | `author` | no | Shown in the plugin list. |
 | `command` | no | The program and its arguments, as a list (no shell). Leave it out for a Python package. |
-| `mode` | no | `resident` (the default): one process that runs while YUI runs. `oneshot`: a new process for each command call (see "The oneshot mode"). |
-| `menu_items` | oneshot only | The menu items, as a list of `{location, order, label, command, args}` (`args` is optional). |
-| `commands` | no | oneshot only: ids of commands that have no menu item. |
+| `mode` | no | `resident` (the default): one process that runs while YUI runs. `on_demand`: a new process for each command call (see "The on_demand mode"). |
+| `menu_items` | no | on_demand only: the menu items, as a list of `{location, order, label, command, args}` (`args` is optional). |
+| `commands` | no | on_demand only: ids of commands that have no menu item. An `on_demand` plugin needs at least one menu item or command. |
 
 A plugin whose `plugin.yaml` does not fit is not loaded; the reason is shown in the plugin list and in `plugin.log`.
 
@@ -65,7 +65,7 @@ Changes apply the next time YUI starts. This includes enabling or disabling a pl
 
 ## The app object
 
-`register(app)` is called once at startup. The `app` object has these methods.
+`register(app)` is called once in each process: at startup, or for each call in the `on_demand` mode. The `app` object has these methods.
 
 ### `app.log(message)`
 
@@ -105,24 +105,33 @@ Plugin items are always enabled and never checked.
 
 Later versions may add more keys to `ctx`. Do not rely on `ctx` having only these keys.
 
-## The oneshot mode
+## The on_demand mode
 
-With `mode: oneshot`, YUI starts a new process for each command call and does not keep one running. Use it for a command that is run rarely, or that should not keep memory. There is no `register`, so the menu items are written in `plugin.yaml`:
+With `mode: on_demand`, no process runs until a command is called. YUI starts a new process for each call and stops it when the command has answered. Use it for a command that is run rarely, or that should not keep memory. No process runs when the menus are built, so the menu items are written in `plugin.yaml`:
 
 ```yaml
 name: say-once
 version: 0.1.0
 api_version: 1
-mode: oneshot
+mode: on_demand
 menu_items:
   - {location: menu/view, order: 500, label: "Say once", command: plugin.say-once.say, args: {greeting: hi}}
 ```
 
-The example plugin `examples/plugins/hello-oneshot/` shows it: each call writes its process id to `plugin.log`, and the id differs every time. For a Python package, write `register(app)` and `func(ctx, args)` as usual: `register` is called in the new process only to find the command, `app.add_menu_item` is ignored and `app.log` writes to the standard error. For any other program, give a `command` that contains `{input}` and `{output}`, for example `command: [./run, "{input}", "{output}"]`. YUI writes the input file (one msgpack map: `v`, `command`, `target`, `args`), runs the command with the two paths, and reads the output file (one msgpack map: `v`, `ok`, `error`, `result`). A call fails when `ok` is false or the program exits with a non-zero status; one failed call does not disable the plugin, and the reason is shown in the status bar. Whatever the program writes to the standard output or the standard error goes to `plugin.log`. A call has no time limit; the processes still running are stopped when YUI quits.
+The example plugin `examples/plugins/hello-on-demand/` shows it: each call writes its process id to `plugin.log`, and the id differs every time.
+
+- The code is the same as for `resident`: write `register(app)` and `func(ctx, args)`. `register` is called in every new process. YUI takes the menu items and commands only from `plugin.yaml`, so items added with `app.add_menu_item` do not appear.
+- Nothing is kept from an earlier call: module variables start afresh. Write what must last to a file.
+- A call made while another one runs gets its own process, so two calls may run at the same time.
+- Starting Python and importing packages happens on every call, and must finish within five seconds. The command itself has no time limit.
+- A failed call, for any reason, never disables the plugin. The reason is shown in the status bar and written to `plugin.log`.
+- After the answer, the process has about half a second to end by itself; then YUI stops it. Do not leave work running in a thread.
+
+A program with its own `command` works the same way; it speaks the protocol described in [plugin-protocol.md](plugin-protocol.md).
 
 ## Failures and plugin.log
 
-Every load and every failure is written to `plugin.log` in the plugins folder. The reasons are also shown in the status bar and in the plugin list. A failure never stops YUI:
+Every load and every failure is written to `plugin.log` in the plugins folder. The reasons are also shown in the status bar and in the plugin list. A failure never stops YUI. For an `on_demand` plugin, only a wrong `plugin.yaml` or an unsupported `api_version` keeps it from being loaded; every other failure below fails only that call. For a `resident` plugin:
 
 - A wrong `plugin.yaml`, or an unsupported `api_version`, means the plugin is not loaded.
 - An exception in `register` means the plugin is not loaded. Nothing it added is kept.
@@ -130,7 +139,7 @@ Every load and every failure is written to `plugin.log` in the plugins folder. T
 - If the plugin process cannot start (for example, Python is not found; set `plugins.python`) or ends before it answers the start-up request, the plugin is not loaded, and the last line it wrote to the standard error is the reason.
 - `register` must finish, and the plugin must answer YUI's first request, within five seconds at startup; otherwise the plugin fails.
 - A command has no time limit. A command that never returns keeps that plugin busy until YUI quits; other plugins are not affected.
-- YUI stops every plugin process when it quits.
+- YUI stops every plugin process when it quits, also one that is running a command: it closes the standard input, waits about half a second, and then stops the process.
 
 ## api_version
 
@@ -161,4 +170,4 @@ Copy the folder to `<config>/yui/plugins/hello-yui/`, enable it, restart YUI, an
 
 - Installing plugins with `pip` or entry points. Plugins are folders for now.
 - Enabled or checked state computed by Python for a menu item.
-- Calling the app's data (the structure, the selection) from a plugin: a read-only view is planned but not yet defined.
+- Reading the app's data (the structure, the selection) through the `app` object. The plugin API already answers it to a plugin that speaks the protocol itself (see [plugin-protocol.md](plugin-protocol.md)); functions for Python packages are planned.

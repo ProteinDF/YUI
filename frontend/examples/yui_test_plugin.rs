@@ -1,8 +1,9 @@
 //! テスト専用: プラグインのふりをする子プロセス（`plugin_process::child` のテストが起動する）。
 //!
-//! 引数でふるまいを選ぶ（標準入出力の JSON-RPC 2.0。`initialize` の要求を待って答える）:
+//! 1 つ目の引数でふるまいを、2 つ目の引数で名乗る名前（省くと `test-plugin`）を選ぶ（標準入出力の JSON-RPC 2.0。
+//! `initialize` の要求を待って答える）:
 //! - なし / `stderr`: `initialize` に答え、`command/execute` に答える（`stderr` は標準エラーにも書く）
-//! - `silent`: `initialize` に答えない
+//! - `silent`: `initialize` に答えない（受け取ったら、番号を標準エラーに書く）
 //! - `badinit`: `initialize` にエラーで答える
 //! - `newapi`: 新しい API の版（1.9）を必要とすると答える。`wrongname`: 別の名前で答える
 //! - `dieinit`: `initialize` を受けたら終わる
@@ -10,90 +11,87 @@
 //! - `nullid`: `id` が null の要求を送り、答えのエラーコードを標準エラーに書く
 //! - `flood`: `initialize` に答えたあと、標準入力を読まずに、要求 `test/big` を送り続ける
 //! - `stubborn`: `initialize` に答えたあと、標準入力が閉じても終わらない（強制終了のテスト用）
-//!
-//! - `oneshot <入力> <出力>`: 入力ファイルのコマンドを 1 回実行し、出力ファイルを書いて終わる
+//! - `badcaps`: 受け付けられない能力（名前空間の外のコマンド、知らない場所の項目）を答える
 //!
 //! `command/execute` のコマンドは、名前の最後で選ぶ: `echo`（args をそのまま返す）、`target`（target を返す）、
-//! `fail`（エラー `boom`）、`log`（`log/message` を 1 行送る。`oneshot` では標準出力と標準エラーに書く）、
+//! `fail`（エラー `boom`）、`log`（`log/message` を 1 行送る）、
 //! `exit`（答えずに終わる）、`ask`（args の `method` と `params` で YUI に要求を送り、答えかエラーを返す）、
 //! `burst`（args の `methods` の要求を、答えを待たずに全部送り、答えを届いた順に並べて返す）、
-//! `hang`（`oneshot` で、終わらない）。
+//! `pid`（プロセスの番号を返す）、`count`（このプロセスで `count` を実行した回数を返す）、
+//! `hang`（番号をログに書き、答えずに止まる。標準入力が閉じても終わらない）、
+//! `bye`（args の数だけ `x` を並べた文字列を答えて、すぐ終わる）、
+//! `linger`（番号を答えてから、`hang` と同じように止まる）、`garble`（JSON ではない行を書いて止まる）、
+//! `look`（選択と構造を YUI に頼み、構造のファイルを読んで、番号、答え、ファイルの大きさを返す）、
+//! `hold`（構造を頼み、ファイルのパスと番号をログに書いて、`hang` と同じように止まる）。
 #![allow(dead_code)]
 
 #[path = "../src/plugin_process/protocol.rs"]
 mod protocol;
 
 use protocol::{Message, RpcError, read_message, write_message};
-use rmpv::Value;
-use serde_json::json;
-use std::io::{BufReader, stdin, stdout};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write, stdin, stdout};
 use std::thread::sleep;
 use std::time::Duration;
 
-/// `oneshot`: 入力ファイルのコマンドを実行して、出力ファイルを書く
-fn run_oneshot(input: &str, output: &str) {
-    let bytes = std::fs::read(input).expect("read the input file");
-    let value = rmpv::decode::read_value(&mut bytes.as_slice()).expect("msgpack");
-    let get = |key: &str| {
-        value
-            .as_map()
-            .and_then(|map| map.iter().find(|(k, _)| k.as_str() == Some(key)))
-            .map(|(_, v)| v.clone())
-            .unwrap_or(Value::Nil)
+/// YUI に要求を送り、答え（`result` か `error` を持つ JSON）を待つ。その間に届く、ほかのメッセージは捨てる
+fn ask(out: &mut impl Write, input: &mut impl BufRead, method: &str, params: Value) -> Value {
+    let question = Message::Request {
+        id: json!("q1"),
+        method: method.to_string(),
+        params,
     };
-    let command = get("command").as_str().unwrap_or("").to_string();
-    let (ok, error, result) = match command.rsplit('.').next().unwrap_or("") {
-        "echo" => (true, Value::Nil, get("args")),
-        "fail" => (false, Value::from("boom"), Value::Nil),
-        "log" => {
-            println!("printed to stdout");
-            eprintln!("written to stderr");
-            (true, Value::Nil, Value::Nil)
+    write_message(out, &question).expect("ask");
+    while let Ok(Some(next)) = read_message(input) {
+        if let Message::Response { id, outcome } = next
+            && id == json!("q1")
+        {
+            return match outcome {
+                Ok(value) => json!({"result": value}),
+                Err(e) => json!({"error": {"code": e.code, "message": e.message}}),
+            };
         }
-        "exit" => {
-            eprintln!("goodbye from exit");
-            std::process::exit(3);
-        }
-        "hang" => loop {
-            sleep(Duration::from_secs(1));
-        },
-        other => (
-            false,
-            Value::from(format!("unknown command '{other}'")),
-            Value::Nil,
-        ),
-    };
-    let reply = Value::Map(vec![
-        (Value::from("v"), Value::from(protocol::PROTOCOL_VERSION)),
-        (Value::from("ok"), Value::Boolean(ok)),
-        (Value::from("error"), error),
-        (Value::from("result"), result),
-    ]);
-    let mut body = Vec::new();
-    rmpv::encode::write_value(&mut body, &reply).expect("encode");
-    std::fs::write(output, body).expect("write the output file");
+    }
+    json!({})
 }
 
-fn initialize_result(mode: &str) -> serde_json::Value {
+fn log(out: &mut impl Write, message: String) {
+    let line = Message::notification("log/message", json!({"message": message}));
+    write_message(out, &line).expect("log");
+}
+
+/// 止められるまで、何もしない
+fn hang() -> ! {
+    loop {
+        sleep(Duration::from_secs(1));
+    }
+}
+
+fn initialize_result(mode: &str, name: &str) -> Value {
+    let echo = if mode == "badcaps" {
+        "file.new".to_string()
+    } else {
+        format!("plugin.{name}.echo")
+    };
     json!({
-        "name": if mode == "wrongname" { "someone-else" } else { "test-plugin" },
+        "name": if mode == "wrongname" { "someone-else" } else { name },
         "version": "1.0",
         "apiVersion": if mode == "newapi" { "1.9" } else { "1.0" },
         "capabilities": {
-            "commands": ["plugin.test-plugin.echo", "plugin.test-plugin.fail"],
+            "commands": [echo, format!("plugin.{name}.fail")],
             "menuItems": [{
-                "location": "menu/view",
+                "location": if mode == "badcaps" { "menu/nowhere" } else { "menu/view" },
                 "order": 500,
                 "label": "Echo",
-                "command": "plugin.test-plugin.echo"
+                "command": echo
             }]
         }
     })
 }
 
 /// `initialize` の内容の要点（テストが標準エラーで確かめる）
-fn describe_initialize(params: &serde_json::Value) -> String {
-    let text = |value: &serde_json::Value| value.as_str().unwrap_or("?").to_string();
+fn describe_initialize(params: &Value) -> String {
+    let text = |value: &Value| value.as_str().unwrap_or("?").to_string();
     let methods: Vec<String> = params["api"]["methods"]
         .as_array()
         .map(|list| list.iter().map(text).collect())
@@ -111,10 +109,8 @@ fn describe_initialize(params: &serde_json::Value) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).cloned().unwrap_or_default();
-    if mode == "oneshot" {
-        run_oneshot(&args[2], &args[3]);
-        return;
-    }
+    let name = args.get(2).map_or("test-plugin", String::as_str);
+    let mut count = 0;
     let mut out = stdout().lock();
     let mut input = BufReader::new(stdin().lock());
 
@@ -122,7 +118,6 @@ fn main() {
         eprintln!("hello on stderr");
     }
     if mode == "garbage" {
-        use std::io::Write;
         writeln!(out, "this is not json").expect("garbage");
         out.flush().expect("flush");
         // YUI が読むのをやめても、標準入力が閉じるまで待つ
@@ -132,9 +127,9 @@ fn main() {
 
     if mode == "nullid" {
         let question = Message::Request {
-            id: serde_json::Value::Null,
+            id: Value::Null,
             method: "rpc.discover".into(),
-            params: serde_json::Value::Null,
+            params: Value::Null,
         };
         write_message(&mut out, &question).expect("null id");
         while let Ok(Some(message)) = read_message(&mut input) {
@@ -159,7 +154,10 @@ fn main() {
             }
             Message::Request { id, method, params } if method == "initialize" => {
                 match mode.as_str() {
-                    "silent" => continue,
+                    "silent" => {
+                        eprintln!("silent in {}.", std::process::id());
+                        continue;
+                    }
                     "dieinit" => std::process::exit(3),
                     "badinit" => {
                         let error = RpcError::new(-32000, "unsupported protocol");
@@ -171,20 +169,21 @@ fn main() {
                 if mode == "stderr" {
                     eprintln!("{}", describe_initialize(&params));
                 }
-                write_message(&mut out, &Message::success(id, initialize_result(&mode)))
-                    .expect("initialize");
+                write_message(
+                    &mut out,
+                    &Message::success(id, initialize_result(&mode, name)),
+                )
+                .expect("initialize");
                 if mode == "flood" {
                     for i in 0u64.. {
-                        let ask = Message::request(i, "test/big", serde_json::Value::Null);
+                        let ask = Message::request(i, "test/big", Value::Null);
                         if write_message(&mut out, &ask).is_err() {
                             return;
                         }
                     }
                 }
                 if mode == "stubborn" {
-                    loop {
-                        sleep(Duration::from_secs(1));
-                    }
+                    hang();
                 }
             }
             Message::Request { id, method, params } if method == "command/execute" => {
@@ -194,40 +193,66 @@ fn main() {
                     "target" => Message::success(id, params["target"].clone()),
                     "fail" => Message::failure(id, RpcError::new(-32000, "boom")),
                     "log" => {
-                        write_message(
-                            &mut out,
-                            &Message::notification("log/message", json!({"message": "a log line"})),
+                        log(&mut out, "a log line".into());
+                        Message::success(id, Value::Null)
+                    }
+                    "pid" => Message::success(id, json!(std::process::id())),
+                    "count" => {
+                        count += 1;
+                        Message::success(id, json!(count))
+                    }
+                    "hang" => {
+                        log(&mut out, format!("hanging in {}.", std::process::id()));
+                        hang();
+                    }
+                    "bye" => {
+                        let size = params["args"].as_u64().unwrap_or(0) as usize;
+                        let answer = Message::success(id, json!("x".repeat(size)));
+                        write_message(&mut out, &answer).expect("result");
+                        std::process::exit(0);
+                    }
+                    "linger" => {
+                        let answer = Message::success(id, json!(std::process::id()));
+                        write_message(&mut out, &answer).expect("result");
+                        hang();
+                    }
+                    "garble" => {
+                        writeln!(out, "this is not json").expect("garble");
+                        out.flush().expect("flush");
+                        hang();
+                    }
+                    "look" => {
+                        let selection = ask(&mut out, &mut input, "selection/get", Value::Null);
+                        let structure = ask(&mut out, &mut input, "structure/get", Value::Null);
+                        let path = structure["result"]["path"].as_str().unwrap_or("");
+                        let bytes = std::fs::read(path).map(|b| b.len()).unwrap_or(0);
+                        Message::success(
+                            id,
+                            json!({
+                                "pid": std::process::id(),
+                                "selection": selection,
+                                "structure": structure,
+                                "bytes": bytes,
+                            }),
                         )
-                        .expect("log");
-                        Message::success(id, serde_json::Value::Null)
+                    }
+                    "hold" => {
+                        let structure = ask(&mut out, &mut input, "structure/get", Value::Null);
+                        let path = structure["result"]["path"].as_str().unwrap_or("");
+                        log(
+                            &mut out,
+                            format!("holding {path} in {}.", std::process::id()),
+                        );
+                        hang();
                     }
                     "exit" => {
                         eprintln!("goodbye from exit");
                         std::process::exit(3);
                     }
                     "ask" => {
-                        let ask = &params["args"];
-                        let question = Message::Request {
-                            id: json!("q1"),
-                            method: ask["method"].as_str().unwrap_or("").to_string(),
-                            params: ask["params"].clone(),
-                        };
-                        write_message(&mut out, &question).expect("ask");
-                        // 答えが来るまで読む（その間に届く、ほかのメッセージは捨てる）
-                        let mut answer = json!({});
-                        while let Ok(Some(next)) = read_message(&mut input) {
-                            if let Message::Response { id, outcome } = next
-                                && id == json!("q1")
-                            {
-                                answer = match outcome {
-                                    Ok(value) => json!({"result": value}),
-                                    Err(e) => {
-                                        json!({"error": {"code": e.code, "message": e.message}})
-                                    }
-                                };
-                                break;
-                            }
-                        }
+                        let question = &params["args"];
+                        let method = question["method"].as_str().unwrap_or("");
+                        let answer = ask(&mut out, &mut input, method, question["params"].clone());
                         Message::success(id, answer)
                     }
                     "burst" => {
@@ -236,7 +261,7 @@ fn main() {
                             let ask = Message::request(
                                 i as u64,
                                 method.as_str().expect("a method"),
-                                serde_json::Value::Null,
+                                Value::Null,
                             );
                             write_message(&mut out, &ask).expect("ask");
                         }

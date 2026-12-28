@@ -1,6 +1,6 @@
 //! プラグインのメニューとコマンド（段階 6k-iii、architecture.md §6.4 と §8.7）。
 //!
-//! 起動時に読めたプラグインが `register` で宣言したコマンドとメニュー項目（`add_command` / `add_menu_item`）を、
+//! 起動時に読めたプラグインが宣言したコマンドとメニュー項目（`resident` は `initialize` の答え、`on_demand` は `plugin.yaml`）を、
 //! アプリのコマンドとメニューの受け口に入れる。押されたコマンドはプラグインのプロセスに頼み、
 //! UI は待たない。コマンドが失敗したプラグインは、以後その項目を出さず、押せなくする（アプリは止めない）。
 
@@ -37,7 +37,7 @@ pub struct ItemSpec {
     pub args: Value,
 }
 
-/// プラグインが `initialize` の答えで宣言した内容（`oneshot` は `plugin.yaml` の内容）を検査する。識別子は `plugin.<name>.` で始まり、場所は §8.7 の一覧にあり、
+/// プラグインが `initialize` の答えで宣言した内容（`on_demand` は `plugin.yaml` の内容）を検査する。識別子は `plugin.<name>.` で始まり、場所は §8.7 の一覧にあり、
 /// 項目のコマンドはそのプラグインが宣言したものでなければならない。違えば、そのプラグインは失敗になる。
 pub fn contribution_from_register(
     plugin: &str,
@@ -189,9 +189,9 @@ pub fn command_outcome(reply: CommandOutcome) -> Result<(), CommandError> {
 }
 
 /// この失敗で、プラグインを無効にするか。常駐のプラグインが使えなくなったとき（プロセスが終わった、通信が切れた）
-/// だけ。コマンドのエラーと、都度呼び出し（`oneshot`）の失敗は、その呼び出しだけの失敗である。
-pub fn disables_plugin(error: &CommandError, oneshot: bool) -> bool {
-    matches!(error, CommandError::Lost(_)) && !oneshot
+/// だけ。コマンドのエラーと、呼び出しごとに起動するプラグイン（`on_demand`）の失敗は、その呼び出しだけの失敗である。
+pub fn disables_plugin(error: &CommandError, on_demand: bool) -> bool {
+    matches!(error, CommandError::Lost(_)) && !on_demand
 }
 
 /// コマンドをプラグインのプロセスに頼む。待つのは別のスレッドで、UI は止めない。

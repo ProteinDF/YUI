@@ -36,9 +36,11 @@ pub fn random_dir(plugin: &str) -> io::Result<PathBuf> {
     Ok(std::env::temp_dir().join(format!("yui-plugin-{plugin}-{random}")))
 }
 
-/// 新しく作った、自分だけが使える一時フォルダー（終わりに、中のファイルごと消す）
+#[cfg(test)]
+/// テスト用: 新しく作った、自分だけが使える一時フォルダー（終わりに、中のファイルごと消す）
 pub struct PrivateDir(PathBuf);
 
+#[cfg(test)]
 impl PrivateDir {
     pub fn create(plugin: &str) -> io::Result<Self> {
         let dir = random_dir(plugin)?;
@@ -51,9 +53,10 @@ impl PrivateDir {
     }
 }
 
+#[cfg(test)]
 impl Drop for PrivateDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        super::child::remove_scratch(&self.0);
     }
 }
 

@@ -9,7 +9,8 @@
 //!
 //! プラグインごとに、標準出力を読むスレッド、要求に届いた順に答えるスレッド、標準入力に書くスレッドを 1 本ずつ
 //! 持つ。書くのは `Outbox` に入れるだけなので、標準入力を読まないプラグインがいても、頼む側（UI）と `shutdown` は
-//! 止まらない。
+//! 止まらない。もう 1 本のスレッドが、プロセスの終了を見張る。プラグインが起動した別のプロセスが標準出力を
+//! 引き継いでいると、プラグインが終わっても標準出力は閉じないため。
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -80,6 +81,13 @@ const REQUEST_LIMIT: usize = 64;
 const EXITED: &str = "the plugin process exited";
 /// `Drop` で、標準入力を閉じたあとに終了を待つ時間
 const DROP_GRACE: Duration = Duration::from_millis(500);
+
+/// プロセスが終わったかを調べる間隔
+const EXIT_POLL: Duration = Duration::from_millis(200);
+/// プロセスが終わったあと、標準出力に何も届かない時間がこれだけ続いたら、通信を終わりにする
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+/// プロセスが終わったあと、残った出力を読むのを待つ時間の上限（ほかのプロセスが書き続けていても、終わりにする）
+const EXIT_LIMIT: Duration = Duration::from_secs(5);
 
 /// `initialize` が済まなかった理由
 #[derive(Debug, PartialEq, Eq)]
@@ -211,6 +219,22 @@ impl Shared {
             pending(Err(failure));
         }
     }
+
+    /// 通信を終わりにする。待っている要求を失敗にし、これからの要求も断る。何度呼んでもよい。
+    fn end(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        // もう答えを受け取れないので、残りを書いたら標準入力を閉じる
+        self.outbox.close();
+        self.fail_all(EXITED);
+    }
+
+    /// 答えを待っている要求を、すべて失敗にする
+    fn fail_all(&self, reason: &str) {
+        let rest: Vec<Pending> = lock(&self.pending).drain().map(|(_, p)| p).collect();
+        for pending in rest {
+            pending(Err(Failure::Lost(reason.to_string())));
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -219,11 +243,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// 起動したプラグインの子プロセス
 pub struct ChildPlugin {
-    child: Mutex<Child>,
+    name: String,
+    log: PathBuf,
+    /// 止め終えるまで持ち続ける（同時に止めようとした側は、止まるのを待つ）
+    child: Arc<Mutex<Child>>,
     shared: Arc<Shared>,
     stderr: Arc<StderrTail>,
     next_id: AtomicU64,
-    stopped: AtomicBool,
     api: Arc<dyn ApiHandler>,
 }
 
@@ -280,11 +306,12 @@ impl ChildPlugin {
         });
         // 先に作る。この後で失敗したら、`Drop` がプロセスを止める。
         let plugin = Self {
-            child: Mutex::new(child),
+            name: name.to_string(),
+            log: log.to_path_buf(),
+            child: Arc::new(Mutex::new(child)),
             shared: shared.clone(),
             stderr: Arc::new(StderrTail::default()),
             next_id: AtomicU64::new(1),
-            stopped: AtomicBool::new(false),
             api: api.clone(),
         };
 
@@ -297,8 +324,21 @@ impl ChildPlugin {
             let (shared, api, name) = (shared.clone(), api.clone(), name.to_string());
             start_thread("api", move || answer_loop(&name, &waiting, &shared, &api))?;
         }
+        let progress = Arc::new(Progress::default());
+        {
+            let (child, shared) = (plugin.child.clone(), shared.clone());
+            let (progress, api) = (progress.clone(), api.clone());
+            start_thread("exit", move || {
+                watch_exit(&child, &shared, &progress);
+                api.stopped();
+            })?;
+        }
         {
             let (name, log) = (name.to_string(), log.to_path_buf());
+            let stdout = Tracked {
+                inner: stdout,
+                progress,
+            };
             start_thread("read", move || {
                 read_loop(&name, stdout, &shared, &requests, &log);
                 api.stopped();
@@ -417,6 +457,7 @@ impl ChildPlugin {
 
     /// コマンドの実行（`command/execute`）を頼む。結果は、返した受け口に 1 回だけ届く
     /// （時間の制限は、呼ぶ側が決める）。送れなかったとき、プロセスが終わっていたときは、失敗がすぐ入る。
+    /// そのコマンドだけの失敗（`Rejected`）は、ここで `log` に書く。`Lost` は、扱いを決める側が書く。
     pub fn invoke(&self, command: &str, target: Value, args: Value) -> Receiver<CommandOutcome> {
         let (tx, rx) = mpsc::channel();
         let params = serde_json::to_value(ExecuteParams {
@@ -427,6 +468,7 @@ impl ChildPlugin {
         .unwrap_or(Value::Null);
         self.api.command_started();
         let api = self.api.clone();
+        let (log, failed) = (self.log.clone(), format!("{}: {command} failed", self.name));
         self.request("command/execute", params, move |reply| {
             api.command_finished();
             let outcome = match reply {
@@ -436,21 +478,24 @@ impl ChildPlugin {
                 Err(Failure::NotSent(reason)) => Err(CommandError::Rejected(reason)),
                 Err(Failure::Lost(reason)) => Err(CommandError::Lost(reason)),
             };
+            if let Err(CommandError::Rejected(reason)) = &outcome {
+                append_log(&log, &format!("{failed}: {reason}"));
+            }
             let _ = tx.send(outcome);
         });
         rx
     }
 
     /// 標準入力を閉じ、`grace` まで終わるのを待つ。それでも動いていれば止める。何度呼んでもよい。
+    /// 戻ったときには、プロセスは終わり、`ApiHandler::stopped` の後片付けも済んでいる（ほかのスレッドが先に
+    /// 止め始めていても、それが済むまで待つ）。
     pub fn shutdown(&self, grace: Duration) {
-        if self.stopped.swap(true, Ordering::SeqCst) {
-            return;
-        }
         // 書き終えたら標準入力を閉じるように頼む。行儀のよいプラグインは、これで終わる。書くスレッドが
         // 詰まっていても、ここでは待たない（プロセスを止めれば、書き込みは失敗して終わる）。
         self.shared.outbox.close();
         let mut child = lock(&self.child);
         let deadline = Instant::now() + grace;
+        // 既に終わっていれば、`try_wait` はすぐ返る
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => break,
@@ -463,6 +508,8 @@ impl ChildPlugin {
             }
         }
         self.api.stopped();
+        // 別のプロセスが標準出力を持ち続けると、読み取りは終わらない。`watch_exit` を待たずに、ここで失敗にする。
+        self.shared.fail_all("the plugin was stopped");
     }
 }
 
@@ -581,13 +628,59 @@ fn read_loop(
             }
         }
     }
-    shared.alive.store(false, Ordering::SeqCst);
-    // もう答えを受け取れないので、残りを書いたら標準入力を閉じる
-    shared.outbox.close();
-    let rest: Vec<Pending> = lock(&shared.pending).drain().map(|(_, p)| p).collect();
-    for pending in rest {
-        pending(Err(Failure::Lost(EXITED.to_string())));
+    shared.end();
+}
+
+/// 標準出力の読み取りの進み具合（`watch_exit` が、残った出力を読み終えたかを見る）
+#[derive(Default)]
+struct Progress {
+    /// 出力が届くのを待っている（読んだものを処理している間は偽）
+    waiting: AtomicBool,
+    /// 読み終えた回数
+    reads: AtomicU64,
+}
+
+/// 進み具合を記録しながら読む
+struct Tracked<R> {
+    inner: R,
+    progress: Arc<Progress>,
+}
+
+impl<R: std::io::Read> std::io::Read for Tracked<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.progress.waiting.store(true, Ordering::SeqCst);
+        let result = self.inner.read(buffer);
+        self.progress.reads.fetch_add(1, Ordering::SeqCst);
+        self.progress.waiting.store(false, Ordering::SeqCst);
+        result
     }
+}
+
+/// プロセスが終わるのを待ち、残った出力が読まれるのを待ってから、通信を終わりにする。
+///
+/// ふつうは、プロセスが終わると標準出力が閉じ、`read_loop` が先に終わりにする。ここで終わりにするのは、別の
+/// プロセスが標準出力を持ち続けているときである。答えを書いてすぐ終わるプラグインの答えは、パイプに残って
+/// いるので、読む側が空のパイプを `EXIT_GRACE` の間待ち続けるまで（最大 `EXIT_LIMIT`）は、終わりにしない。
+fn watch_exit(child: &Mutex<Child>, shared: &Shared, progress: &Progress) {
+    // `shutdown` が止めている間は、`lock` で待つ。止まれば、ここも終わる。
+    while matches!(lock(child).try_wait(), Ok(None)) {
+        thread::sleep(EXIT_POLL);
+    }
+    let exited = Instant::now();
+    let mut idle_since = exited;
+    let mut reads = progress.reads.load(Ordering::SeqCst);
+    while shared.alive.load(Ordering::SeqCst)
+        && idle_since.elapsed() < EXIT_GRACE
+        && exited.elapsed() < EXIT_LIMIT
+    {
+        thread::sleep(Duration::from_millis(10));
+        let now = progress.reads.load(Ordering::SeqCst);
+        if now != reads || !progress.waiting.load(Ordering::SeqCst) {
+            reads = now;
+            idle_since = Instant::now();
+        }
+    }
+    shared.end();
 }
 
 #[cfg(test)]
@@ -661,6 +754,16 @@ pub(crate) fn test_plugin_path() -> String {
 }
 
 #[cfg(test)]
+/// テストの作業フォルダーを消す。止まりかけのプラグインの標準エラーをログに書いている間は、削除が失敗することが
+/// あるので、消えるまで（最大 5 秒）試す。
+pub(crate) fn remove_scratch(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::remove_dir_all(dir).is_err() && dir.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugin_process::protocol::{ApiInfo, ApiVersion, PluginInfo};
@@ -714,7 +817,7 @@ mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            remove_scratch(&self.0);
         }
     }
 
@@ -867,6 +970,9 @@ mod tests {
         let plugin = start_initialized(&scratch, "");
         let rx = plugin.invoke("plugin.test-plugin.fail", Value::Null, Value::Null);
         assert_eq!(rx.recv_timeout(WAIT).expect("a result"), rejected("boom"));
+        // 理由はログにも残る（結果を渡す前に書く）
+        let line = "test-plugin: plugin.test-plugin.fail failed: boom";
+        assert!(scratch.log_text().contains(line), "{}", scratch.log_text());
         let rx = plugin.invoke("plugin.test-plugin.echo", Value::Null, json!(1));
         assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(Some(json!(1))));
     }
@@ -1239,6 +1345,92 @@ mod tests {
         plugin.shutdown(Duration::from_millis(200));
         // 終わらないプラグインがあっても、止める側は待ち続けない
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// 先に止め始めたスレッドがあっても、`shutdown` は、プロセスが終わるまで戻らない
+    #[test]
+    fn a_second_shutdown_waits_until_the_first_is_done() {
+        let scratch = Scratch::new("twice");
+        let plugin = Arc::new(start_initialized(&scratch, "stubborn"));
+        let first = plugin.clone();
+        let stopping = thread::spawn(move || first.shutdown(Duration::from_millis(300)));
+        assert!(wait_until(|| plugin.shared.outbox.is_closed()));
+        plugin.shutdown(Duration::from_millis(300));
+        assert!(matches!(lock(&plugin.child).try_wait(), Ok(Some(_))));
+        stopping.join().unwrap();
+    }
+
+    /// 標準出力を持ち続ける別のプロセス（`sleep`）を残して、テスト用のプラグインを起動する
+    #[cfg(unix)]
+    fn start_with_a_background_process(scratch: &Scratch, mode: &str) -> ChildPlugin {
+        let script = "sleep 30 & exec \"$0\" \"$1\"";
+        let argv = ["sh", "-c", script, &test_plugin_path(), mode];
+        ChildPlugin::spawn(
+            "test-plugin",
+            &argv.map(str::to_string),
+            &scratch.0,
+            &scratch.log(),
+            Arc::new(Ping),
+        )
+        .unwrap()
+    }
+
+    /// 背景のプロセス（30 秒）が終わるより、十分に早く届くこと
+    #[cfg(unix)]
+    const SOON: Duration = Duration::from_secs(10);
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_fails_when_the_plugin_is_stopped_even_if_its_output_stays_open() {
+        let scratch = Scratch::new("grandchild");
+        let plugin = start_with_a_background_process(&scratch, "");
+        plugin.initialize(&initialize_params(), WAIT).unwrap();
+        let rx = plugin.invoke("plugin.test-plugin.hang", Value::Null, Value::Null);
+        plugin.shutdown(Duration::from_millis(200));
+        assert!(matches!(
+            rx.recv_timeout(WAIT).expect("an answer"),
+            Err(CommandError::Lost(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_that_dies_is_noticed_even_if_its_output_stays_open() {
+        let scratch = Scratch::new("grandchild-exit");
+        let plugin = start_with_a_background_process(&scratch, "");
+        plugin.initialize(&initialize_params(), WAIT).unwrap();
+        let rx = plugin.invoke("plugin.test-plugin.exit", Value::Null, Value::Null);
+        assert_eq!(
+            rx.recv_timeout(SOON).expect("an answer"),
+            Err(CommandError::Lost(EXITED.into()))
+        );
+        assert!(!plugin.is_alive());
+
+        let plugin = start_with_a_background_process(&scratch, "dieinit");
+        assert_eq!(
+            plugin.initialize(&initialize_params(), SOON),
+            Err(InitializeError::Exited)
+        );
+    }
+
+    /// 答えを書いてすぐ終わっても、その答えは届く（小さい答えと、パイプに入りきらない大きい答え）
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_written_just_before_the_end_is_read_even_if_the_output_stays_open() {
+        let scratch = Scratch::new("grandchild-bye");
+        for size in [1, 8 * 1024 * 1024] {
+            let plugin = start_with_a_background_process(&scratch, "");
+            plugin.initialize(&initialize_params(), WAIT).unwrap();
+            let rx = plugin.invoke("plugin.test-plugin.bye", Value::Null, json!(size));
+            let answer = rx.recv_timeout(SOON).expect("an answer").expect("ok");
+            assert_eq!(answer.unwrap().as_str().map(str::len), Some(size));
+            // そのあと、終わったことに気づく
+            let deadline = Instant::now() + SOON;
+            while plugin.is_alive() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!plugin.is_alive());
+        }
     }
 
     #[test]

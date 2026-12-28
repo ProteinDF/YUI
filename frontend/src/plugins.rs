@@ -1,26 +1,26 @@
 //! プラグインの読み込みと実行（段階 6k、architecture.md §6.4 と §8.6）。
 //!
 //! `<config>/yui/plugins/<name>/` の `plugin.yaml` を検査し、`settings.yaml` の `plugins: enabled:` に
-//! 書かれたものだけを、子プロセスとして起動する（`plugin_process`）。`command` のないプラグインは、
-//! Python のパッケージとして、同梱のランナーで動かす。失敗は、そのプラグインだけを外して警告にする
-//! （アプリは止まらない）。読み込みと失敗は `plugin.log` に書く（Log Viewer で開ける）。
+//! 書かれたものだけを、子プロセスとして動かす（`plugin_process`）。`resident` は起動時に、`on_demand` は
+//! コマンドを呼ぶたびに起動する。`command` のないプラグインは、Python のパッケージとして、同梱のランナーで動かす。
+//! 読み込みの失敗は、そのプラグインだけを外して警告にする（アプリは止まらない）。読み込みと失敗は `plugin.log` に書く（Log Viewer で開ける）。
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::plugin_process::child::CommandError;
 use crate::plugin_process::child::{ChildPlugin, CommandOutcome, InitializeError};
-use crate::plugin_process::oneshot::{self, OneshotPlugin};
+use crate::plugin_process::on_demand::{self, OnDemandPlugin};
 use crate::plugin_process::protocol::{
     self, ApiInfo, ApiVersion, InitializeParams, InitializeResult, PluginInfo,
 };
-use crate::plugin_process::{convert, python};
+use crate::plugin_process::python;
 
 /// このアプリが答えるプラグイン API の版（`major.minor`）。プラグインが必要とする最低の版
 /// （`plugin.yaml` の `api_version`、`initialize` の `apiVersion`）が、これで満たされなければならない。
@@ -30,12 +30,16 @@ pub const LOG_FILE: &str = "plugin.log";
 /// 起動から `initialize` の答えが届くまでに待つ時間。過ぎたら、そのプラグインを失敗にする。
 const LOAD_WAIT: Duration = Duration::from_secs(5);
 /// プラグインを止めるとき、標準入力を閉じてから、終わるのを待つ時間
-const STOP_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const STOP_GRACE: Duration = Duration::from_millis(500);
+/// すべてのプラグインが終わるのを、アプリを終えるときに待つ時間の上限（全部で）
+const QUIT_LIMIT: Duration = Duration::from_secs(2);
+/// 廃止したファイル渡し（`oneshot`）で、`command` に書いた印
+const REMOVED_PLACEHOLDERS: [&str; 2] = ["{input}", "{output}"];
 
 /// 動いているプラグインの子プロセス（名前 → 子プロセス）
 static RUNNING: Mutex<BTreeMap<String, Arc<ChildPlugin>>> = Mutex::new(BTreeMap::new());
-/// 呼ぶたびにプロセスを起動するプラグイン（名前 → 呼び出し方）
-static ONESHOT: Mutex<BTreeMap<String, Arc<OneshotPlugin>>> = Mutex::new(BTreeMap::new());
+/// 呼び出しごとにプロセスを起動するプラグイン（名前 → 呼び出し方）
+static ON_DEMAND: Mutex<BTreeMap<String, Arc<OnDemandPlugin>>> = Mutex::new(BTreeMap::new());
 
 /// プラグインの動かし方（architecture.md §6.4）。`plugin.yaml` の `mode`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,8 +47,8 @@ pub enum PluginMode {
     /// 長く動く 1 つのプロセス。`initialize` の答えでコマンドとメニュー項目を宣言する
     #[default]
     Resident,
-    /// コマンドを呼ぶたびに、入出力のファイルを渡してプロセスを起動する
-    Oneshot,
+    /// コマンドを呼ぶたびに、新しいプロセスを起動する。コマンドとメニュー項目は `plugin.yaml` に書く
+    OnDemand,
 }
 
 /// `plugin.yaml` の内容
@@ -61,9 +65,9 @@ pub struct Manifest {
     pub mode: PluginMode,
     /// 起動するコマンド（プログラムと引数。シェルは通さない）。省くと空（Python のパッケージとして、ランナーで動かす）
     pub command: Vec<String>,
-    /// `oneshot` のプラグインのメニュー項目（`register` がないので、`plugin.yaml` に書く）
+    /// `on_demand` のプラグインのメニュー項目（起動時にプロセスがないので、`plugin.yaml` に書く）
     pub menu_items: Vec<DeclaredItem>,
-    /// `oneshot` のプラグインの、メニューに出さないコマンドの識別子
+    /// `on_demand` のプラグインの、メニューに出さないコマンドの識別子
     pub commands: Vec<String>,
 }
 
@@ -120,8 +124,14 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
     let mode = match map.get("mode") {
         None => PluginMode::Resident,
         Some(serde_yaml::Value::String(s)) if s == "resident" => PluginMode::Resident,
-        Some(serde_yaml::Value::String(s)) if s == "oneshot" => PluginMode::Oneshot,
-        Some(_) => return Err("plugin.yaml 'mode' must be 'resident' or 'oneshot'".into()),
+        Some(serde_yaml::Value::String(s)) if s == "on_demand" => PluginMode::OnDemand,
+        Some(serde_yaml::Value::String(s)) if s == "oneshot" => {
+            return Err(
+                "plugin.yaml 'mode: oneshot' was removed; use 'mode: on_demand' (a new process for each call, with the same protocol as resident)"
+                    .into(),
+            );
+        }
+        Some(_) => return Err("plugin.yaml 'mode' must be 'resident' or 'on_demand'".into()),
     };
     let command_error = || "plugin.yaml 'command' must be a non-empty list of strings".to_string();
     let command = match map.get("command") {
@@ -138,6 +148,14 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
         }
         Some(_) => return Err(command_error()),
     };
+    if let Some(mark) = REMOVED_PLACEHOLDERS
+        .iter()
+        .find(|mark| command.iter().any(|arg| arg.contains(**mark)))
+    {
+        return Err(format!(
+            "plugin.yaml 'command' contains {mark}, but passing files was removed; use 'mode: on_demand' and speak the plugin protocol over the standard input and output"
+        ));
+    }
     let commands = match map.get("commands") {
         None => Vec::new(),
         Some(serde_yaml::Value::Sequence(items)) => items
@@ -158,7 +176,7 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
     };
     if mode == PluginMode::Resident && (!commands.is_empty() || !menu_items.is_empty()) {
         return Err(
-            "plugin.yaml 'menu_items' and 'commands' are only for mode: oneshot (a resident plugin declares them in its answer to initialize)"
+            "plugin.yaml 'menu_items' and 'commands' are only for mode: on_demand (a resident plugin declares them in its answer to initialize)"
                 .into(),
         );
     }
@@ -263,6 +281,7 @@ pub fn start(enabled: &[String], python: Option<&str>) -> Vec<String> {
 /// `enabled` に並んだプラグインを、`dir` から読む。結果は `plugin.log` にも書く。
 pub fn load_all(dir: &Path, enabled: &[String], python: Option<&str>) -> Vec<String> {
     let log = dir.join(LOG_FILE);
+    let _ = fs::create_dir_all(dir);
     let mut warnings = Vec::new();
     let mut seen = HashSet::new();
     for name in enabled {
@@ -298,60 +317,134 @@ fn load_one(
     let text = fs::read_to_string(folder.join("plugin.yaml"))
         .map_err(|e| format!("cannot read plugin.yaml ({e})"))?;
     let manifest = parse_manifest(&text, name)?;
-    if manifest.mode == PluginMode::Oneshot {
-        return load_oneshot(&folder, &manifest, python, log);
-    }
-
-    // `command` があればそのまま実行する。なければ Python のパッケージとして、ランナーで動かす。
-    let uses_runner = manifest.command.is_empty();
-    let argv = if uses_runner {
-        if !folder.join("__init__.py").is_file() {
-            return Err("the plugin has no 'command' and no __init__.py".into());
-        }
-        let python = python.unwrap_or(python::default_python());
-        python::command_for(python, &folder, &manifest.name, &manifest.version)
+    let on_demand = manifest.mode == PluginMode::OnDemand;
+    let version = manifest.version.clone();
+    let launch = Launch::new(folder, manifest, python, log)?;
+    let contribution = if on_demand {
+        load_on_demand(launch)?
     } else {
-        manifest.command.clone()
+        load_resident(&launch)?
     };
-    let api = Arc::new(crate::plugin_api::PluginApi::new(&manifest.name));
-    let plugin = ChildPlugin::spawn(&manifest.name, &argv, &folder, log, api).map_err(|e| {
-        if uses_runner {
-            format!("{e}; set 'plugins.python' in settings.yaml to the Python to use")
-        } else {
-            e
-        }
-    })?;
-    // 初期化に失敗したら、`plugin` はここで捨てられ、プロセスは止まる
-    let contribution = initialize_plugin(&plugin, &manifest)?;
-    if let Ok(mut running) = RUNNING.lock() {
-        running.insert(manifest.name.clone(), Arc::new(plugin));
-    }
-    Ok((manifest.version, contribution))
+    Ok((version, contribution))
 }
 
-/// `oneshot` のプラグインを読む。プロセスは起動しない（呼ぶたびに起動する）。メニュー項目は `plugin.yaml` から。
-fn load_oneshot(
-    folder: &Path,
-    manifest: &Manifest,
-    python: Option<&str>,
-    log: &Path,
-) -> Result<(String, crate::plugin_menu::Contribution), String> {
-    let template = if manifest.command.is_empty() {
-        if !folder.join("__init__.py").is_file() {
-            return Err("the plugin has no 'command' and no __init__.py".into());
-        }
-        let python = python.unwrap_or(python::default_python());
-        python::oneshot_command_for(python, folder, &manifest.name, &manifest.version)
-    } else if oneshot::has_placeholders(&manifest.command) {
-        manifest.command.clone()
-    } else {
-        return Err(format!(
-            "a oneshot 'command' must contain {} and {}",
-            oneshot::INPUT_PLACEHOLDER,
-            oneshot::OUTPUT_PLACEHOLDER
-        ));
-    };
+/// プラグインのプロセスの起動のしかた（どちらの寿命でも同じ）
+pub(crate) struct Launch {
+    pub(crate) manifest: Manifest,
+    pub(crate) log: PathBuf,
+    folder: PathBuf,
+    argv: Vec<String>,
+    /// 同梱のランナーで動かす（`command` のない Python のパッケージ）
+    uses_runner: bool,
+}
 
+impl Launch {
+    /// `command` があればそのまま実行する。なければ Python のパッケージとして、ランナーで動かす。
+    pub(crate) fn new(
+        folder: PathBuf,
+        manifest: Manifest,
+        python: Option<&str>,
+        log: &Path,
+    ) -> Result<Self, String> {
+        let uses_runner = manifest.command.is_empty();
+        let argv = if uses_runner {
+            if !folder.join("__init__.py").is_file() {
+                return Err("the plugin has no 'command' and no __init__.py".into());
+            }
+            let python = python.unwrap_or(python::default_python());
+            python::command_for(python, &folder, &manifest.name, &manifest.version)
+        } else {
+            manifest.command.clone()
+        };
+        Ok(Self {
+            manifest,
+            log: log.to_path_buf(),
+            folder,
+            argv,
+            uses_runner,
+        })
+    }
+
+    /// 新しいプロセスを起動する
+    pub(crate) fn spawn(&self) -> Result<ChildPlugin, String> {
+        let name = &self.manifest.name;
+        let api = Arc::new(crate::plugin_api::PluginApi::new(name));
+        ChildPlugin::spawn(name, &self.argv, &self.folder, &self.log, api).map_err(|e| {
+            if self.uses_runner {
+                format!("{e}; set 'plugins.python' in settings.yaml to the Python to use")
+            } else {
+                e
+            }
+        })
+    }
+
+    /// `initialize` を送り、答えの名前と、必要な API の版を検査する。プロセスが先に終わったときは、
+    /// 標準エラーの最後の行を理由にする。
+    pub(crate) fn initialize(&self, plugin: &ChildPlugin) -> Result<InitializeResult, String> {
+        let name = &self.manifest.name;
+        let params = InitializeParams {
+            protocol_version: protocol::PROTOCOL_VERSION,
+            app: protocol::AppInfo {
+                name: "YUI".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
+            api: ApiInfo {
+                version: API_VERSION,
+                methods: crate::plugin_api::method_names(),
+            },
+            plugin: PluginInfo { name: name.clone() },
+        };
+        let result = plugin.initialize(&params, LOAD_WAIT).map_err(|e| match e {
+            InitializeError::Timeout => format!(
+                "did not answer initialize within {} seconds",
+                LOAD_WAIT.as_secs()
+            ),
+            InitializeError::Exited => exit_reason(plugin),
+            InitializeError::Failed(reason) => reason,
+        })?;
+        if result.name != *name {
+            return Err(format!(
+                "the plugin says its name is '{}', not '{name}'",
+                result.name
+            ));
+        }
+        if !result.api_version.is_met_by(API_VERSION) {
+            return Err(format!(
+                "the plugin needs API {}, but this app has {API_VERSION}",
+                result.api_version
+            ));
+        }
+        Ok(result)
+    }
+
+    /// 通知 `initialized` を送る（答えの検査のあと）
+    pub(crate) fn confirm(&self, plugin: &ChildPlugin) -> Result<(), String> {
+        plugin
+            .notify("initialized", serde_json::json!({}))
+            .map_err(|e| format!("cannot send initialized ({e})"))
+    }
+}
+
+/// `resident` のプラグインを起動する。初期化に失敗したら、`plugin` は捨てられ、プロセスは止まる。
+fn load_resident(launch: &Launch) -> Result<crate::plugin_menu::Contribution, String> {
+    let plugin = launch.spawn()?;
+    let capabilities = launch.initialize(&plugin)?.capabilities;
+    let contribution = crate::plugin_menu::contribution_from_register(
+        &launch.manifest.name,
+        capabilities.commands,
+        capabilities.menu_items,
+    )?;
+    launch.confirm(&plugin)?;
+    if let Ok(mut running) = RUNNING.lock() {
+        running.insert(launch.manifest.name.clone(), Arc::new(plugin));
+    }
+    Ok(contribution)
+}
+
+/// `on_demand` のプラグインを読む。プロセスは起動しない（呼び出しごとに起動する）。コマンドとメニュー項目は
+/// `plugin.yaml` から取り、`resident` と同じ検査を通す。
+fn load_on_demand(launch: Launch) -> Result<crate::plugin_menu::Contribution, String> {
+    let manifest = &launch.manifest;
     // コマンドは、メニュー項目のコマンドと `commands` を合わせたもの（重ねない）
     let mut commands: Vec<String> = Vec::new();
     for id in manifest
@@ -365,7 +458,10 @@ fn load_oneshot(
         }
     }
     if commands.is_empty() {
-        return Err("a oneshot plugin declares no command (use menu_items or commands)".into());
+        return Err(
+            "an on_demand plugin declares no command (use 'menu_items' or 'commands' in plugin.yaml)"
+                .into(),
+        );
     }
     let items = manifest
         .menu_items
@@ -378,81 +474,20 @@ fn load_oneshot(
             args: item.args.clone(),
         })
         .collect();
-    let contribution =
-        crate::plugin_menu::contribution_from_register(&manifest.name, commands, items)?;
-    if let Ok(mut oneshots) = ONESHOT.lock() {
-        oneshots.insert(
-            manifest.name.clone(),
-            Arc::new(OneshotPlugin::new(&manifest.name, folder, template, log)),
-        );
+    let name = manifest.name.clone();
+    let contribution = crate::plugin_menu::contribution_from_register(&name, commands, items)?;
+    if let Ok(mut plugins) = ON_DEMAND.lock() {
+        let plugin = OnDemandPlugin::new(launch, on_demand::calls());
+        plugins.insert(name, Arc::new(plugin));
     }
-    Ok((manifest.version.clone(), contribution))
-}
-
-/// 起動のときに読んだ、`oneshot` のプラグインか（失敗しても外さない。呼び出しごとの失敗として扱う）
-pub fn is_oneshot(name: &str) -> bool {
-    ONESHOT
-        .lock()
-        .is_ok_and(|oneshots| oneshots.contains_key(name))
-}
-
-/// `initialize` を送って答えを検査し、通知 `initialized` を送る。プロセスが先に終わったときは、
-/// 標準エラーの最後の行を理由にする。
-fn initialize_plugin(
-    plugin: &ChildPlugin,
-    manifest: &Manifest,
-) -> Result<crate::plugin_menu::Contribution, String> {
-    let params = InitializeParams {
-        protocol_version: protocol::PROTOCOL_VERSION,
-        app: protocol::AppInfo {
-            name: "YUI".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-        },
-        api: ApiInfo {
-            version: API_VERSION,
-            methods: crate::plugin_api::method_names(),
-        },
-        plugin: PluginInfo {
-            name: manifest.name.clone(),
-        },
-    };
-    let result = plugin.initialize(&params, LOAD_WAIT).map_err(|e| match e {
-        InitializeError::Timeout => format!(
-            "did not answer initialize within {} seconds",
-            LOAD_WAIT.as_secs()
-        ),
-        InitializeError::Exited => exit_reason(plugin),
-        InitializeError::Failed(reason) => reason,
-    })?;
-    let contribution = check_initialize_result(manifest, result)?;
-    plugin
-        .notify("initialized", serde_json::json!({}))
-        .map_err(|e| format!("cannot send initialized ({e})"))?;
     Ok(contribution)
 }
 
-/// `initialize` の答え（名前、必要な API の版、能力）を検査する
-fn check_initialize_result(
-    manifest: &Manifest,
-    result: InitializeResult,
-) -> Result<crate::plugin_menu::Contribution, String> {
-    if result.name != manifest.name {
-        return Err(format!(
-            "the plugin says its name is '{}', not '{}'",
-            result.name, manifest.name
-        ));
-    }
-    if !result.api_version.is_met_by(API_VERSION) {
-        return Err(format!(
-            "the plugin needs API {}, but this app has {API_VERSION}",
-            result.api_version
-        ));
-    }
-    crate::plugin_menu::contribution_from_register(
-        &manifest.name,
-        result.capabilities.commands,
-        result.capabilities.menu_items,
-    )
+/// 起動のときに読んだ、`on_demand` のプラグインか（失敗しても外さない。呼び出しごとの失敗として扱う）
+pub fn is_on_demand(name: &str) -> bool {
+    ON_DEMAND
+        .lock()
+        .is_ok_and(|plugins| plugins.contains_key(name))
 }
 
 /// `initialize` の答えの前にプロセスが終わったときの理由。ランナーは、失敗を `register failed: ...` の行で知らせる。
@@ -467,7 +502,8 @@ fn exit_reason(plugin: &ChildPlugin) -> String {
     }
 }
 
-/// プラグインのコマンドを、その子プロセスに頼む。返るのは結果の受け口（待つのは呼び出し側）。
+/// プラグインのコマンドを、その子プロセスに頼む（`on_demand` なら、新しいプロセスを起動する）。
+/// 返るのは結果の受け口（待つのは呼び出し側）。
 /// `payload` は `{"target": ..., "args": ...}`。
 pub fn invoke(
     plugin: &str,
@@ -485,13 +521,13 @@ pub fn invoke(
     if let Some(child) = running {
         return Ok(child.invoke(id, target.clone(), args.clone()));
     }
-    let oneshot = ONESHOT
+    let on_demand = ON_DEMAND
         .lock()
         .map_err(|_| "the plugin list is unusable".to_string())?
         .get(plugin)
         .cloned();
-    match oneshot {
-        Some(plugin) => Ok(plugin.call(id, convert::from_json(target), convert::from_json(args))),
+    match on_demand {
+        Some(plugin) => Ok(plugin.call(id, target.clone(), args.clone())),
         None => Err(format!("plugin {plugin} is not running")),
     }
 }
@@ -507,29 +543,43 @@ pub fn stop_plugin(name: &str) {
     }
 }
 
-/// アプリを終えるとき、すべてのプラグインを止める（終わるのを待つ）。
+/// アプリを終えるとき、すべてのプラグインを止める。プロセスが終わり、一時フォルダーが消えるまで、
+/// 全部で最大 `QUIT_LIMIT` 待つ。
 pub fn stop_all() {
-    let plugins: Vec<Arc<ChildPlugin>> = RUNNING
+    let residents = RUNNING
         .lock()
         .map(|mut running| std::mem::take(&mut *running).into_values().collect())
         .unwrap_or_default();
-    let handles: Vec<_> = plugins
-        .into_iter()
-        .map(|plugin| std::thread::spawn(move || plugin.shutdown(STOP_GRACE)))
-        .collect();
-    for handle in handles {
-        let _ = handle.join();
-    }
-    oneshot::kill_all();
+    stop_processes(residents, &on_demand::calls(), QUIT_LIMIT);
 }
 
-/// ログに 1 行足す。書けなくても、読み込みは続ける。
-pub(crate) fn append_log(log: &Path, line: &str) {
-    if let Some(parent) = log.parent() {
-        let _ = fs::create_dir_all(parent);
+/// `residents` と、`calls` の動いている呼び出しを同時に止めて、終わるのを全部で最大 `limit` 待つ。
+/// すべて終われば真。
+pub(crate) fn stop_processes(
+    residents: Vec<Arc<ChildPlugin>>,
+    calls: &on_demand::Calls,
+    limit: Duration,
+) -> bool {
+    let deadline = Instant::now() + limit;
+    let (done, waiting) = mpsc::channel::<()>();
+    for plugin in residents {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            plugin.shutdown(STOP_GRACE);
+            drop(done);
+        });
     }
+    drop(done);
+    let calls_ended = calls.stop(limit);
+    // すべてのスレッドが `done` を捨てると、切断のエラーで戻る
+    let left = deadline.saturating_duration_since(Instant::now());
+    calls_ended && waiting.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Disconnected)
+}
+
+/// ログに 1 行足す。同時に書かれても行が混ざりにくいように、改行まで 1 回で書く。書けなくても続ける。フォルダーは作らない（読み込みのときに `load_all` が作る）。
+pub(crate) fn append_log(log: &Path, line: &str) {
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log) {
-        let _ = writeln!(file, "{line}");
+        let _ = file.write_all(format!("{line}\n").as_bytes());
     }
 }
 
@@ -621,10 +671,10 @@ mod tests {
 
     #[test]
     fn parses_the_mode_and_the_command() {
-        let text = format!("{GOOD}mode: oneshot\ncommand: [python3, run.py, \"{{input}}\"]\n");
+        let text = format!("{GOOD}mode: on_demand\ncommand: [python3, run.py, --fast]\n");
         let m = parse_manifest(&text, "sample").expect("valid");
-        assert_eq!(m.mode, PluginMode::Oneshot);
-        assert_eq!(m.command, ["python3", "run.py", "{input}"]);
+        assert_eq!(m.mode, PluginMode::OnDemand);
+        assert_eq!(m.command, ["python3", "run.py", "--fast"]);
 
         let resident = format!("{GOOD}mode: resident\n");
         assert_eq!(
@@ -636,7 +686,10 @@ mod tests {
     #[test]
     fn rejects_a_wrong_mode_or_command() {
         let bad_mode = parse_manifest(&format!("{GOOD}mode: daemon\n"), "sample").unwrap_err();
-        assert!(bad_mode.contains("'mode'"), "{bad_mode}");
+        assert!(
+            bad_mode.contains("must be 'resident' or 'on_demand'"),
+            "{bad_mode}"
+        );
 
         for bad in [
             "command: python3\n",
@@ -648,10 +701,38 @@ mod tests {
         }
     }
 
+    /// 廃止した `oneshot` と、ファイル渡しの印は、`on_demand` を案内する誤りになる
     #[test]
-    fn parses_the_menu_items_and_commands_of_a_oneshot_plugin() {
+    fn the_removed_oneshot_mode_and_its_marks_point_at_on_demand() {
+        let files = "command: [run, \"{input}\", \"{output}\"]\n";
+        let oneshot = format!("{GOOD}mode: oneshot\n{files}");
+        let error = parse_manifest(&oneshot, "sample").unwrap_err();
+        assert!(
+            error.contains("'mode: oneshot' was removed; use 'mode: on_demand'"),
+            "{error}"
+        );
+        for (mode, command, mark) in [
+            ("on_demand", files, "{input}"),
+            (
+                "on_demand",
+                "command: [run, \"--out={output}\"]\n",
+                "{output}",
+            ),
+            ("resident", files, "{input}"),
+        ] {
+            let text = format!("{GOOD}mode: {mode}\n{command}");
+            let error = parse_manifest(&text, "sample").unwrap_err();
+            assert!(
+                error.contains(&format!("contains {mark}")) && error.contains("mode: on_demand"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_the_menu_items_and_commands_of_an_on_demand_plugin() {
         let text = format!(
-            "{GOOD}mode: oneshot\ncommand: [run, \"{{input}}\", \"{{output}}\"]\ncommands: [plugin.sample.extra]\nmenu_items:\n  - {{location: menu/view, order: 500, label: Say, command: plugin.sample.say, args: {{greeting: hi}}}}\n  - {{location: context/viewport, order: 1, label: Show, command: plugin.sample.show}}\n"
+            "{GOOD}mode: on_demand\ncommand: [run]\ncommands: [plugin.sample.extra]\nmenu_items:\n  - {{location: menu/view, order: 500, label: Say, command: plugin.sample.say, args: {{greeting: hi}}}}\n  - {{location: context/viewport, order: 1, label: Show, command: plugin.sample.show}}\n"
         );
         let m = parse_manifest(&text, "sample").expect("valid");
         assert_eq!(m.commands, ["plugin.sample.extra"]);
@@ -665,7 +746,7 @@ mod tests {
 
     #[test]
     fn rejects_menu_items_that_do_not_fit() {
-        let oneshot = format!("{GOOD}mode: oneshot\n");
+        let on_demand = format!("{GOOD}mode: on_demand\n");
         for (bad, needs) in [
             ("menu_items: x\n", "must be a list"),
             ("menu_items:\n  - nope\n", "must be a mapping"),
@@ -688,10 +769,10 @@ mod tests {
             ("commands: [1]\n", "'commands'"),
             ("commands: x\n", "'commands'"),
         ] {
-            let error = parse_manifest(&format!("{oneshot}{bad}"), "sample").unwrap_err();
+            let error = parse_manifest(&format!("{on_demand}{bad}"), "sample").unwrap_err();
             assert!(error.contains(needs), "{bad}: {error}");
         }
-        // 常駐のプラグインは `register` で宣言するので、書けない
+        // 常駐のプラグインは `initialize` の答えで宣言するので、書けない
         let resident = parse_manifest(
             &format!(
                 "{GOOD}menu_items:\n  - {{location: menu/view, order: 1, label: L, command: c}}\n"
@@ -699,7 +780,7 @@ mod tests {
             "sample",
         )
         .unwrap_err();
-        assert!(resident.contains("only for mode: oneshot"), "{resident}");
+        assert!(resident.contains("only for mode: on_demand"), "{resident}");
     }
 
     /// テスト用の一時フォルダー（テストごとに別の名前）
@@ -750,10 +831,10 @@ mod tests {
         let log = fs::read_to_string(dir.join(LOG_FILE)).expect("log written");
         assert!(log.contains("absent: failed"), "{log}");
         assert!(log.contains("bad: failed"), "{log}");
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
-    use crate::plugin_process::child::test_plugin_path;
+    use crate::plugin_process::child::{remove_scratch, test_plugin_path};
     use crate::plugin_process::python::find_python;
 
     /// 動く Python。ない環境では `None` で、その Python を使うテストは読み飛ばす
@@ -819,7 +900,7 @@ mod tests {
         assert!(log.contains("good-one: from helper"), "{log}");
         assert!(log.contains("broken: failed: RuntimeError: boom"), "{log}");
         stop_plugin("good-one");
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
     /// 登録したコマンドを、プラグインのプロセスで実行する。例外は失敗として返る。
@@ -875,7 +956,7 @@ mod tests {
             Err(CommandError::Rejected("ValueError: bad".to_string()))
         );
         stop_plugin("cmd");
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
     /// 同梱のサンプル（`examples/plugins/` の 3 つ）が、そのまま読めて、コマンドも動く。
@@ -886,7 +967,7 @@ mod tests {
         };
         let dir = scratch("example");
         let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/plugins");
-        for name in ["hello-yui", "atom-info", "hello-oneshot"] {
+        for name in ["hello-yui", "atom-info", "hello-on-demand"] {
             let target = dir.join(name);
             fs::create_dir_all(&target).unwrap();
             for file in ["plugin.yaml", "__init__.py"] {
@@ -898,7 +979,7 @@ mod tests {
         let enabled = vec![
             "hello-yui".to_string(),
             "atom-info".to_string(),
-            "hello-oneshot".to_string(),
+            "hello-on-demand".to_string(),
         ];
         let warnings = load_all(&dir, &enabled, Some(&python));
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -924,11 +1005,11 @@ mod tests {
         )
         .expect("running");
         assert_eq!(wait(atom), Ok(()));
-        // `oneshot` のサンプルは、呼ぶたびに新しいプロセスが動く（プロセスの番号が違う）
+        // `on_demand` のサンプルは、呼ぶたびに新しいプロセスが動く（プロセスの番号が違う）
         for _ in 0..2 {
             let once = invoke(
-                "hello-oneshot",
-                "plugin.hello-oneshot.say",
+                "hello-on-demand",
+                "plugin.hello-on-demand.say",
                 &serde_json::json!({"target": null, "args": {"greeting": "hi"}}),
             )
             .expect("running");
@@ -940,12 +1021,12 @@ mod tests {
         assert!(text.contains("atom-info: atom 42"), "{text}");
         let pids: std::collections::BTreeSet<&str> = text
             .lines()
-            .filter_map(|l| l.strip_prefix("hello-oneshot: hi from the View menu (process "))
+            .filter_map(|l| l.strip_prefix("hello-on-demand: hi from the View menu (process "))
             .collect();
         assert_eq!(pids.len(), 2, "two calls, two processes: {text}");
         stop_plugin("hello-yui");
         stop_plugin("atom-info");
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
     /// 手引きの例（`examples/protocol/raw-python`）は、プロトコルを直接話す。`msgpack` のパッケージがあれば動かす。
@@ -992,7 +1073,7 @@ mod tests {
             "{log}"
         );
         stop_plugin("raw-python");
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
     /// `initialize` が、文書にあるメソッドの一覧と API の版を渡し、プラグインは `rpc.discover` で文書を読める
@@ -1050,7 +1131,7 @@ mod tests {
             .expect("an answer");
         assert_eq!(outcome.unwrap()["error"]["code"], -32601);
         stop_plugin("test-plugin");
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
     /// `command` のあるプラグインは、そのまま実行する（Python でなくてよい）。
@@ -1060,16 +1141,16 @@ mod tests {
         let program = test_plugin_path();
         make_plugin(
             &dir,
-            "test-plugin",
-            &format!("command: [\"{program}\"]\n"),
+            "own-command",
+            &format!("command: [\"{program}\", \"\", own-command]\n"),
             None,
         );
-        let warnings = load_all(&dir, &["test-plugin".to_string()], None);
+        let warnings = load_all(&dir, &["own-command".to_string()], None);
         assert!(warnings.is_empty(), "{warnings:?}");
 
         let echoed = invoke(
-            "test-plugin",
-            "plugin.test-plugin.echo",
+            "own-command",
+            "plugin.own-command.echo",
             &serde_json::json!({"target": null, "args": {"n": 3}}),
         )
         .expect("running");
@@ -1081,8 +1162,8 @@ mod tests {
             ),
             Ok(())
         );
-        stop_plugin("test-plugin");
-        let _ = fs::remove_dir_all(&dir);
+        stop_plugin("own-command");
+        remove_scratch(&dir);
     }
 
     #[test]
@@ -1092,13 +1173,8 @@ mod tests {
 
         // 名前が、プラグインの自己申告と違う
         make_plugin(&dir, "other", &format!("command: [\"{program}\"]\n"), None);
-        // `oneshot` の `command` に、入力と出力の印がない
-        make_plugin(
-            &dir,
-            "later",
-            "mode: oneshot\ncommand: [\"x\"]\nmenu_items:\n  - {location: menu/view, order: 1, label: L, command: plugin.later.x}\n",
-            None,
-        );
+        // 廃止した方式
+        make_plugin(&dir, "later", "mode: oneshot\n", None);
         // `command` も `__init__.py` もない
         make_plugin(&dir, "empty", "", None);
         // 起動できない `command`
@@ -1121,7 +1197,7 @@ mod tests {
             "{warnings:?}"
         );
         assert!(
-            has("a oneshot 'command' must contain {input} and {output}"),
+            has("plugin later: plugin.yaml 'mode: oneshot' was removed; use 'mode: on_demand'"),
             "{warnings:?}"
         );
         assert!(has("no 'command' and no __init__.py"), "{warnings:?}");
@@ -1129,7 +1205,7 @@ mod tests {
             has("cannot start 'yui-no-such-program-xyz'"),
             "{warnings:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
     /// 新しい API が要る、名前が違う、`initialize` にエラーで答えるプラグインは、理由をつけて断る
@@ -1146,7 +1222,7 @@ mod tests {
                 None,
             );
             let warnings = load_all(&dir, &[name.to_string()], None);
-            let _ = fs::remove_dir_all(&dir);
+            remove_scratch(&dir);
             warnings
         };
         let newer = load("newapi", "test-plugin");
@@ -1183,7 +1259,7 @@ mod tests {
             warnings[0].contains("did not answer initialize within 5 seconds"),
             "{warnings:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
     #[test]
@@ -1198,151 +1274,175 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("cannot start"), "{warnings:?}");
         assert!(warnings[0].contains("plugins.python"), "{warnings:?}");
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
-    /// `oneshot` のプラグイン: メニュー項目は `plugin.yaml` から。プロセスは呼ぶたびに起動する。
+    fn wait_for(reply: Receiver<CommandOutcome>) -> CommandOutcome {
+        reply
+            .recv_timeout(Duration::from_secs(30))
+            .expect("replies")
+    }
+
+    /// `on_demand` のプラグイン: メニュー項目は `plugin.yaml` から。プロセスは呼ぶたびに起動する。
     #[test]
-    fn a_oneshot_plugin_declares_its_items_in_plugin_yaml_and_runs_once_per_call() {
-        let dir = scratch("oneshot");
+    fn an_on_demand_plugin_declares_its_items_in_plugin_yaml_and_runs_once_per_call() {
+        let dir = scratch("on-demand");
         let program = test_plugin_path();
         make_plugin(
             &dir,
-            "oneshot-one",
+            "od-one",
             &format!(
-                "mode: oneshot\ncommand: [\"{program}\", oneshot, \"{{input}}\", \"{{output}}\"]\nmenu_items:\n  - {{location: menu/view, order: 500, label: Echo, command: plugin.oneshot-one.echo}}\ncommands: [plugin.oneshot-one.fail]\n"
+                "mode: on_demand\ncommand: [\"{program}\", stderr, od-one]\nmenu_items:\n  - {{location: menu/view, order: 500, label: Echo, command: plugin.od-one.echo, args: {{n: 1}}}}\ncommands: [plugin.od-one.fail]\n"
             ),
             None,
         );
-        let warnings = load_all(&dir, &["oneshot-one".to_string()], None);
+        let log = dir.join(LOG_FILE);
+        let (_, contribution) = load_one(&dir, "od-one", None, &log).expect("loads");
+        assert_eq!(
+            contribution.commands,
+            ["plugin.od-one.echo", "plugin.od-one.fail"]
+        );
+        assert_eq!(contribution.items.len(), 1);
+        assert_eq!(contribution.items[0].label, "Echo");
+        assert_eq!(contribution.items[0].args, serde_json::json!({"n": 1}));
+        assert!(is_on_demand("od-one"));
+        assert!(!is_on_demand("never-heard-of"));
+
+        let echoed = invoke(
+            "od-one",
+            "plugin.od-one.echo",
+            &serde_json::json!({"target": null, "args": {"n": 3}}),
+        );
+        assert_eq!(
+            wait_for(echoed.expect("an on_demand plugin")),
+            Ok(Some(serde_json::json!({"n": 3})))
+        );
+        // `commands` だけに書いたコマンドも呼べる。失敗は、その呼び出しの失敗
+        let failed = invoke("od-one", "plugin.od-one.fail", &serde_json::json!({}));
+        assert_eq!(
+            wait_for(failed.expect("an on_demand plugin")),
+            Err(CommandError::Rejected("boom".to_string()))
+        );
+        remove_scratch(&dir);
+    }
+
+    /// 起動時にプロセスを起動しないので、起動できないプログラムでも読み込みは成功し、失敗は呼んだときに分かる。
+    /// 何度失敗しても、プラグインは外れない。
+    #[test]
+    fn an_on_demand_plugin_is_not_started_at_load_and_a_failed_call_does_not_disable_it() {
+        let dir = scratch("on-demand-fails");
+        make_plugin(
+            &dir,
+            "od-missing",
+            "mode: on_demand\ncommand: [yui-no-such-program-xyz]\ncommands: [plugin.od-missing.x]\n",
+            None,
+        );
+        let warnings = load_all(&dir, &["od-missing".to_string()], None);
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(is_oneshot("oneshot-one"));
-        assert!(!is_oneshot("never-heard-of"));
+        assert!(log_text(&dir).contains("od-missing 0.1.0: loaded"));
+
+        let mut app = crate::app::Yui::default();
+        for _ in 0..2 {
+            let reply = invoke("od-missing", "plugin.od-missing.x", &serde_json::json!({}));
+            let error = wait_for(reply.expect("still there")).unwrap_err();
+            assert!(error.reason().contains("cannot start"), "{error:?}");
+            let _ = app.update(crate::app::Message::PluginCommandDone {
+                plugin: "od-missing".into(),
+                result: Err(error),
+            });
+            assert!(!crate::plugin_menu::is_failed("od-missing"));
+        }
         assert!(
-            log_text(&dir).contains("oneshot-one 0.1.0: loaded"),
+            log_text(&dir).contains("od-missing: plugin.od-missing.x failed: cannot start"),
             "{}",
             log_text(&dir)
         );
-
-        let wait = |reply: Receiver<CommandOutcome>| {
-            reply
-                .recv_timeout(Duration::from_secs(10))
-                .expect("replies")
-        };
-        let echoed = invoke(
-            "oneshot-one",
-            "plugin.oneshot-one.echo",
-            &serde_json::json!({"target": null, "args": {"n": 3}}),
-        )
-        .expect("a oneshot plugin");
-        assert_eq!(wait(echoed), Ok(Some(serde_json::json!({"n": 3}))));
-        // `commands` だけに書いたコマンドも呼べる。失敗は、その呼び出しの失敗
-        let failed = invoke(
-            "oneshot-one",
-            "plugin.oneshot-one.fail",
-            &serde_json::json!({}),
-        )
-        .expect("a oneshot plugin");
-        assert_eq!(
-            wait(failed),
-            Err(CommandError::Rejected("boom".to_string()))
-        );
-        let _ = fs::remove_dir_all(&dir);
+        remove_scratch(&dir);
     }
 
-    /// Python のパッケージを `oneshot` で動かす: ランナーが `register(app)` でコマンドを探し、
-    /// 呼ぶたびに 1 回だけ実行する。`add_menu_item` は無視される（項目は `plugin.yaml` から）。
+    /// 同じ Python のパッケージが、`plugin.yaml` の `mode` だけを変えて、どちらの寿命でも動く。
+    /// `on_demand` では、モジュールの状態は残らない。
     #[test]
-    fn a_python_oneshot_plugin_runs_register_and_the_command_for_each_call() {
+    fn a_python_package_runs_unchanged_in_both_lifetimes() {
         let Some(python) = python_or_skip() else {
             return;
         };
-        let dir = scratch("py-oneshot");
-        make_plugin(
-            &dir,
-            "py-once",
-            "mode: oneshot\nmenu_items:\n  - {location: menu/view, order: 500, label: Say, command: plugin.py-once.say}\n",
-            Some(concat!(
+        let dir = scratch("lifetimes");
+        for (name, extra) in [
+            ("py-stays", "mode: resident\n"),
+            (
+                "py-fresh",
+                "mode: on_demand\nmenu_items:\n  - {location: menu/view, order: 500, label: Say, command: plugin.py-fresh.say}\ncommands: [plugin.py-fresh.boom]\n",
+            ),
+        ] {
+            let source = concat!(
+                "import itertools\n",
+                "numbers = itertools.count(1)\n",
                 "def register(app):\n",
                 "    def say(ctx, args):\n",
                 "        app.log('said ' + args['word'] + ' at ' + str(ctx.target['atom_id']))\n",
-                "        return {'echo': args['word']}\n",
+                "        print('printed')\n",
+                "        return {'echo': args['word'], 'call': next(numbers)}\n",
                 "    def boom(ctx, args):\n",
                 "        raise ValueError('bad')\n",
-                "    app.add_command('plugin.py-once.say', say)\n",
-                "    app.add_command('plugin.py-once.boom', boom)\n",
-                "    app.add_menu_item('menu/help', 1, 'Ignored', 'plugin.py-once.say')\n",
-            )),
-        );
-        let warnings = load_all(&dir, &["py-once".to_string()], Some(&python));
+                "    app.add_command('plugin.NAME.say', say)\n",
+                "    app.add_command('plugin.NAME.boom', boom)\n",
+                "    app.add_menu_item('menu/view', 1, 'Say', 'plugin.NAME.say')\n",
+            );
+            make_plugin(&dir, name, extra, Some(&source.replace("NAME", name)));
+        }
+        let enabled = ["py-stays".to_string(), "py-fresh".to_string()];
+        let warnings = load_all(&dir, &enabled, Some(&python));
         assert!(warnings.is_empty(), "{warnings:?}");
 
-        let wait = |reply: Receiver<CommandOutcome>| {
-            reply
-                .recv_timeout(Duration::from_secs(20))
-                .expect("replies")
-        };
-        let said = invoke(
-            "py-once",
-            "plugin.py-once.say",
-            &serde_json::json!({"target": {"kind": "atom", "atom_id": 7}, "args": {"word": "hi"}}),
-        )
-        .expect("a oneshot plugin");
-        assert_eq!(wait(said), Ok(Some(serde_json::json!({"echo": "hi"}))));
-        assert!(
-            log_text(&dir).contains("py-once: said hi at 7"),
-            "{}",
-            log_text(&dir)
-        );
-
-        // 宣言していないコマンド（`boom` は `plugin.yaml` にない）も、渡せば実行される。例外は理由つきの失敗
-        let boom = invoke("py-once", "plugin.py-once.boom", &serde_json::json!({}))
-            .expect("a oneshot plugin");
-        assert_eq!(
-            wait(boom),
-            Err(CommandError::Rejected("ValueError: bad".to_string()))
-        );
-        let _ = fs::remove_dir_all(&dir);
+        for (name, second) in [("py-stays", 2), ("py-fresh", 1)] {
+            for call in [1, second] {
+                let said = invoke(
+                    name,
+                    &format!("plugin.{name}.say"),
+                    &serde_json::json!({"target": {"kind": "atom", "atom_id": 7}, "args": {"word": "hi"}}),
+                );
+                assert_eq!(
+                    wait_for(said.expect("usable")),
+                    Ok(Some(serde_json::json!({"echo": "hi", "call": call}))),
+                    "{name}: {}",
+                    log_text(&dir)
+                );
+            }
+            let boom = invoke(name, &format!("plugin.{name}.boom"), &serde_json::json!({}));
+            assert_eq!(
+                wait_for(boom.expect("usable")),
+                Err(CommandError::Rejected("ValueError: bad".to_string()))
+            );
+            let log = log_text(&dir);
+            assert!(log.contains(&format!("{name}: said hi at 7")), "{log}");
+        }
+        stop_plugin("py-stays");
+        remove_scratch(&dir);
     }
 
     #[test]
-    fn a_oneshot_plugin_that_does_not_fit_the_rules_is_refused_with_a_reason() {
-        let dir = scratch("oneshot-refused");
-        let item =
-            "menu_items:\n  - {location: menu/view, order: 1, label: L, command: plugin.NAME.x}\n";
-        let with_item = |name: &str| item.replace("NAME", name);
+    fn an_on_demand_plugin_that_does_not_fit_the_rules_is_refused_with_a_reason() {
+        let dir = scratch("on-demand-refused");
+        let item = |location: &str, command: &str| {
+            format!(
+                "menu_items:\n  - {{location: {location}, order: 1, label: L, command: {command}}}\n"
+            )
+        };
+        let own = "mode: on_demand\ncommand: [x]\n";
         // `command` も `__init__.py` もない
-        make_plugin(
-            &dir,
-            "no-code",
-            &format!("mode: oneshot\n{}", with_item("no-code")),
-            None,
-        );
+        let no_code = format!("mode: on_demand\n{}", item("menu/view", "plugin.no-code.x"));
+        make_plugin(&dir, "no-code", &no_code, None);
         // コマンドを 1 つも宣言していない
-        make_plugin(
-            &dir,
-            "no-decl",
-            "mode: oneshot\ncommand: [x, \"{input}\", \"{output}\"]\n",
-            None,
-        );
+        make_plugin(&dir, "no-decl", own, None);
         // 場所を知らない
-        make_plugin(
-            &dir,
-            "bad-place",
-            "mode: oneshot\ncommand: [x, \"{input}\", \"{output}\"]\nmenu_items:\n  - {location: menu/edit, order: 1, label: L, command: plugin.bad-place.x}\n",
-            None,
-        );
+        let bad_place = format!("{own}{}", item("menu/edit", "plugin.bad-place.x"));
+        make_plugin(&dir, "bad-place", &bad_place, None);
         // 識別子が名前空間の外
-        make_plugin(
-            &dir,
-            "bad-id",
-            "mode: oneshot\ncommand: [x, \"{input}\", \"{output}\"]\nmenu_items:\n  - {location: menu/view, order: 1, label: L, command: file.new}\n",
-            None,
-        );
-        let enabled: Vec<String> = ["no-code", "no-decl", "bad-place", "bad-id"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let bad_id = format!("{own}{}", item("menu/view", "file.new"));
+        make_plugin(&dir, "bad-id", &bad_id, None);
+
+        let enabled = ["no-code", "no-decl", "bad-place", "bad-id"].map(str::to_string);
         let warnings = load_all(&dir, &enabled, None);
         assert_eq!(warnings.len(), 4, "{warnings:?}");
         let has = |needle: &str| warnings.iter().any(|w| w.contains(needle));
@@ -1350,8 +1450,8 @@ mod tests {
         assert!(has("declares no command"), "{warnings:?}");
         assert!(has("unknown menu location 'menu/edit'"), "{warnings:?}");
         assert!(has("must start with 'plugin.bad-id.'"), "{warnings:?}");
-        assert!(!is_oneshot("no-code") && !is_oneshot("bad-id"));
-        let _ = fs::remove_dir_all(&dir);
+        assert!(!is_on_demand("no-code") && !is_on_demand("bad-id"));
+        remove_scratch(&dir);
     }
 
     #[test]
