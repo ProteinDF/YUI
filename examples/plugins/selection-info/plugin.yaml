@@ -1,0 +1,5 @@
+name: selection-info
+version: 0.1.0
+api_version: 1
+description: Logs the structure and selected atoms by element.
+author: YUI project

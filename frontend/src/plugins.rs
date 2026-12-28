@@ -959,7 +959,7 @@ mod tests {
         remove_scratch(&dir);
     }
 
-    /// 同梱のサンプル（`examples/plugins/` の 3 つ）が、そのまま読めて、コマンドも動く。
+    /// 同梱のサンプルが、そのまま読めて、コマンドも動く。
     #[test]
     fn the_example_plugins_load_and_their_commands_run() {
         let Some(python) = python_or_skip() else {
@@ -967,7 +967,12 @@ mod tests {
         };
         let dir = scratch("example");
         let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/plugins");
-        for name in ["hello-yui", "atom-info", "hello-on-demand"] {
+        for name in [
+            "hello-yui",
+            "atom-info",
+            "hello-on-demand",
+            "selection-info",
+        ] {
             let target = dir.join(name);
             fs::create_dir_all(&target).unwrap();
             for file in ["plugin.yaml", "__init__.py"] {
@@ -980,6 +985,7 @@ mod tests {
             "hello-yui".to_string(),
             "atom-info".to_string(),
             "hello-on-demand".to_string(),
+            "selection-info".to_string(),
         ];
         let warnings = load_all(&dir, &enabled, Some(&python));
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -1026,6 +1032,7 @@ mod tests {
         assert_eq!(pids.len(), 2, "two calls, two processes: {text}");
         stop_plugin("hello-yui");
         stop_plugin("atom-info");
+        stop_plugin("selection-info");
         remove_scratch(&dir);
     }
 

@@ -6,6 +6,8 @@
 
 "結 (YUI)" is a data-driven, multi-modal platform for high-speed visualization, control, and sharing — in both the web browser and native environments — of the computational results and molecular structures produced by ProteinDF/QCLObot, massively parallel large-scale quantum chemistry computation software for proteins. See [`architecture.md`](./architecture.md) for the detailed design, [`ROADMAP.md`](./ROADMAP.md) for the phased implementation plan, and [`TESTING.md`](./TESTING.md) for a hands-on guide to trying what's built so far.
 
+Native Python plugins can read the current structure and selection; see the [plugin guide](docs/plugins/plugin-authoring.md) and `examples/plugins/selection-info/`. This API has not yet been checked in a real window.
+
 ---
 
 ## 🎯 Core Philosophy & Targets
