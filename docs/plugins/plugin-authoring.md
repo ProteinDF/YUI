@@ -95,7 +95,14 @@ Inside a command, `app.structure()` returns `None` if no structure is loaded, ot
 
 The runner reads the file automatically. API errors raise `app.YuiError`, an `Exception` with `code` and `message`; unreadable or invalid structure files use code `-32603`. These two request methods work only on the command execution thread while the command is running; elsewhere (including `register`, module import, other threads and after return) they raise `RuntimeError` without sending a request. They work the same in `resident` and `on_demand`. The runner does not require `numpy`; plugins can convert the lists themselves. See `examples/plugins/selection-info/`.
 
-When YUI ends, `app.*` raises an exception that is not an `Exception`; after the connection stops, `app.log` writes to standard error and returns instead. Do not swallow the exception with a bare `except:` or `except BaseException:`. The process is forcibly terminated if it has not exited about two seconds after stopping, whether the exception was swallowed or cleanup takes too long (for example, a slow `finally`, an `atexit` handler, or a thread that never ends). Unflushed output is lost.
+If the connection to YUI closes while a command is using the API, `app.structure()` and `app.selection()` raise an exception that is not an `Exception`, and so does the `app.log()` call that first finds the connection closed; later `app.log()` calls write to standard error and return. Do not swallow the exception with a bare `except:` or `except BaseException:`.
+
+How long the process has left depends on what stops it:
+
+- When YUI quits, and after each answer in the `on_demand` mode, YUI closes the standard input, waits about half a second, and then stops the process. A `finally` block, an `atexit` handler or a running thread has no more than that.
+- The runner also has its own safety net for a process that nothing else stops, for example after YUI has crashed: once `app.structure()`, `app.selection()` or `app.log()` has found the connection closed, the runner forcibly terminates the process about two seconds later if it is still running (the exception was swallowed, or cleanup takes too long). A plugin that makes none of these calls does not start this timer, so a loop without them keeps running after a crash.
+
+Output that has not been flushed is lost when the process is stopped by force.
 
 ## The ctx argument
 
@@ -114,6 +121,10 @@ When YUI ends, `app.*` raises an exception that is not an `Exception`; after the
 | `file` | `path` (the file in the project tree) |
 
 Later versions may add more keys to `ctx`. Do not rely on `ctx` having only these keys.
+
+## Starting other programs
+
+YUI stops only the plugin process itself, not the programs that the plugin starts. Stop them in the plugin, for example with `subprocess.run(..., timeout=...)`, or by killing and waiting for them in a `finally` block. When the process is stopped by force, no cleanup code runs, and a program that is still running then is left behind. In a Python package the standard input is empty (the null device), also for a program that you start without `stdin`: to send it data, pass `input=` or `stdin=`.
 
 ## The on_demand mode
 
