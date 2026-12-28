@@ -487,8 +487,10 @@ def main(argv):
     stream_out = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
     stream_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
     # A child process inherits fd 0, so point it at the null device: a child that reads its standard input must not take
-    # the messages of YUI. On Windows the copy of a standard stream made by `os.dup` is inheritable, so turn that off.
+    # the messages of YUI. On Windows the copies of standard streams made by `os.dup` are inheritable, so turn that off
+    # for both: a child must not read or write the messages through them.
     os.set_inheritable(stream_in.fileno(), False)
+    os.set_inheritable(stream_out.fileno(), False)
     devnull = os.open(os.devnull, os.O_RDONLY)
     os.dup2(devnull, 0)
     os.close(devnull)
