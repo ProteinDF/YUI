@@ -2,7 +2,7 @@ name: CI
 
 # Runs on every pull request and on pushes to main / develop (Actions are free for a public
 # repository), and can also be started by hand. `scripts/check.sh --trunk` runs the same
-# checks locally; run it before opening a pull request.
+# checks locally (except the Python 3.8 job); run it before opening a pull request.
 'on':
   pull_request:
   push:
@@ -49,6 +49,42 @@ jobs:
 
       - name: Run verification checks
         run: ./scripts/check.sh
+
+  # The plugin runner supports Python 3.8 or later; the job above tests it with 3.12 only.
+  plugins-python38:
+    name: Plugin tests (Python 3.8)
+    # Python 3.8 is not provided for newer images (actions/python-versions).
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.8'
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      # The tests take `python3` from the PATH and are skipped when there is none, so check it first.
+      - name: Check the Python version
+        run: |
+          python3 -c 'import sys; print(sys.version); sys.exit(sys.version_info[:2] != (3, 8))'
+
+      - name: Run plugin tests
+        run: cargo test --locked -p yui-frontend plugin
 
   wasm-bundle:
     name: Trunk Build (WASM)
