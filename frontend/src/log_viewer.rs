@@ -7,6 +7,7 @@ use iced::widget::{button, column, container, row, scrollable, text, text_input}
 use iced::{Element, Fill, Length};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{self, Lang, Msg, tr};
 use crate::log_follow::LogFollow;
 
 /// ログストリーミングメッセージ（backend と共通仕様）
@@ -36,6 +37,47 @@ pub enum LogViewerMessage {
 /// クライアント側で保持する最大行数
 pub const DEFAULT_MAX_LOG_LINES: usize = 5000;
 
+/// ツールバーに出す状態。文字は保存せず、表示するときに言語に合わせて作る
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogViewerStatus {
+    /// まだ何も開いていない
+    Idle,
+    Connecting(String),
+    Disconnected,
+    /// 接続でき、ファイルを監視している
+    Watching(String),
+    /// 接続できたが、ファイルがまだ無い
+    WatchingMissing(String),
+    /// ファイルが作られるのを待っている
+    Waiting(String),
+    /// 行を受け取った（`lines` は保持している行数）
+    Buffered {
+        path: String,
+        lines: usize,
+    },
+    /// エラー（本文は訳さない）
+    Error(String),
+    StreamClosed,
+}
+
+impl LogViewerStatus {
+    /// 指定した言語の表示
+    pub fn label(&self, lang: Lang) -> String {
+        match self {
+            Self::Idle => tr(lang, Msg::LogIdle).to_string(),
+            Self::Connecting(path) => i18n::log_connecting_label(lang, path),
+            Self::Disconnected => tr(lang, Msg::Disconnected).to_string(),
+            Self::Watching(path) => i18n::log_connected_label(lang, path),
+            Self::WatchingMissing(path) => i18n::log_watching_missing_label(lang, path),
+            Self::Waiting(path) => i18n::log_waiting_label(lang, path),
+            Self::Buffered { path, lines } => i18n::log_buffered_label(lang, path, *lines),
+            // エラーは、前置きも含めて英語のまま
+            Self::Error(err) => format!("Error: {err}"),
+            Self::StreamClosed => tr(lang, Msg::LogStreamClosed).to_string(),
+        }
+    }
+}
+
 /// ログビューワーの状態
 #[derive(Debug, Clone)]
 pub struct LogViewerState {
@@ -46,7 +88,7 @@ pub struct LogViewerState {
     pub scroll_offset_y: f32,
     pub path_input: String,
     pub active_log_path: Option<String>,
-    pub status_text: String,
+    pub status: LogViewerStatus,
     /// 最後に `open_local` で開いたローカルファイルのパス（Disconnect → Connect の再接続判定に使う）
     #[cfg(not(target_arch = "wasm32"))]
     local_log_path: Option<std::path::PathBuf>,
@@ -68,7 +110,7 @@ impl Default for LogViewerState {
             scroll_offset_y: 0.0,
             path_input: String::from("job.log"),
             active_log_path: None,
-            status_text: String::from("Idle (enter log file path and click Connect)"),
+            status: LogViewerStatus::Idle,
             #[cfg(not(target_arch = "wasm32"))]
             local_log_path: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -90,7 +132,7 @@ impl LogViewerState {
     pub fn open_local(&mut self, path: std::path::PathBuf) {
         let display = path.display().to_string();
         self.clear();
-        self.status_text = format!("Connecting to '{}'...", display);
+        self.status = LogViewerStatus::Connecting(display.clone());
         self.path_input = display.clone();
         self.active_log_path = Some(display);
         self.local_log_path = Some(path);
@@ -168,13 +210,13 @@ impl LogViewerState {
                         self.clear();
                         self.local_source = false;
                     }
-                    self.status_text = format!("Connecting to '{}'...", trimmed);
+                    self.status = LogViewerStatus::Connecting(trimmed.clone());
                     self.active_log_path = Some(trimmed);
                 }
             }
             LogViewerMessage::DisconnectPressed => {
                 self.active_log_path = None;
-                self.status_text = String::from("Disconnected");
+                self.status = LogViewerStatus::Disconnected;
             }
             LogViewerMessage::FilterChanged(f) => {
                 self.filter = f;
@@ -193,67 +235,72 @@ impl LogViewerState {
             }
             LogViewerMessage::StreamMessageReceived(stream_msg) => match stream_msg {
                 LogStreamMessage::Connected { path, file_exists } => {
-                    self.status_text = if file_exists {
-                        format!("Connected: watching '{}'", path)
+                    self.status = if file_exists {
+                        LogViewerStatus::Watching(path)
                     } else {
-                        format!("Watching '{}' (waiting for file creation)", path)
+                        LogViewerStatus::WatchingMissing(path)
                     };
                 }
                 LogStreamMessage::Waiting { path } => {
-                    self.status_text = format!("Waiting for '{}' to be created...", path);
+                    self.status = LogViewerStatus::Waiting(path);
                 }
                 LogStreamMessage::Lines(lines) => {
                     self.push_lines(lines);
                     if let Some(ref path) = self.active_log_path {
-                        self.status_text =
-                            format!("Watching '{}' ({} lines in buffer)", path, self.lines.len());
+                        self.status = LogViewerStatus::Buffered {
+                            path: path.clone(),
+                            lines: self.lines.len(),
+                        };
                     }
                 }
                 LogStreamMessage::Error(err) => {
-                    self.status_text = format!("Error: {}", err);
+                    self.status = LogViewerStatus::Error(err);
                 }
             },
             LogViewerMessage::ConnectionClosed => {
-                self.status_text = String::from("Stream closed / Disconnected");
+                self.status = LogViewerStatus::StreamClosed;
             }
         }
     }
 
     /// ログビューワー UI の描画
-    pub fn view<'a>(&'a self) -> Element<'a, LogViewerMessage> {
+    pub fn view<'a>(&'a self, lang: Lang) -> Element<'a, LogViewerMessage> {
         // ツールバー
         let is_connected = self.active_log_path.is_some();
         let connect_button = if is_connected {
-            button(text("Disconnect").size(12))
+            button(text(tr(lang, Msg::Disconnect)).size(12))
                 .padding([3, 10])
                 .style(crate::ui_style::secondary_button)
                 .on_press(LogViewerMessage::DisconnectPressed)
         } else {
-            button(text("Connect").size(12))
+            button(text(tr(lang, Msg::Connect)).size(12))
                 .padding([3, 10])
                 .style(crate::ui_style::secondary_button)
                 .on_press(LogViewerMessage::ConnectPressed)
         };
 
-        let auto_scroll_label = if self.auto_scroll {
-            "Auto Scroll: ON"
-        } else {
-            "Auto Scroll: OFF"
-        };
+        let auto_scroll_label = tr(
+            lang,
+            if self.auto_scroll {
+                Msg::AutoScrollOn
+            } else {
+                Msg::AutoScrollOff
+            },
+        );
 
         let toolbar = row![
-            text("Path:")
+            text(tr(lang, Msg::LogPathLabel))
                 .size(12)
                 .color(crate::ui_style::palette().text_subtle),
-            text_input("e.g. job.log", &self.path_input)
+            text_input(tr(lang, Msg::LogPathPlaceholder), &self.path_input)
                 .on_input(LogViewerMessage::PathInputChanged)
                 .size(12)
                 .width(Length::Fixed(200.0)),
             connect_button,
-            text("Filter:")
+            text(tr(lang, Msg::LogFilterLabel))
                 .size(12)
                 .color(crate::ui_style::palette().text_subtle),
-            text_input("Search/filter lines...", &self.filter)
+            text_input(tr(lang, Msg::LogFilterPlaceholder), &self.filter)
                 .on_input(LogViewerMessage::FilterChanged)
                 .size(12)
                 .width(Length::Fixed(180.0)),
@@ -261,16 +308,19 @@ impl LogViewerState {
                 .padding([3, 10])
                 .style(crate::ui_style::secondary_button)
                 .on_press(LogViewerMessage::ToggleAutoScroll),
-            button(text("Clear").size(12))
+            button(text(tr(lang, Msg::Clear)).size(12))
                 .padding([3, 10])
                 .style(crate::ui_style::secondary_button)
                 .on_press(LogViewerMessage::ClearPressed),
-            text(&self.status_text)
+            text(self.status.label(lang))
                 .size(12)
                 .color(crate::ui_style::palette().text_subtle),
         ]
         .spacing(8)
-        .align_y(iced::Alignment::Center);
+        .align_y(iced::Alignment::Center)
+        // 幅が足りないときは、ボタンや状態の表示を潰さずに、次の行へ送る
+        .wrap()
+        .vertical_spacing(4);
 
         // ログテキスト表示
         let mut log_column = column![].spacing(2);
@@ -370,13 +420,80 @@ mod tests {
                 file_exists: true,
             },
         ));
-        assert!(viewer.status_text.contains("test.log"));
+        assert!(viewer.status.label(Lang::En).contains("test.log"));
+        assert!(viewer.status.label(Lang::Ja).contains("test.log"));
 
         viewer.handle_message(LogViewerMessage::StreamMessageReceived(
             LogStreamMessage::Lines(vec!["Test line 1".to_string()]),
         ));
         assert_eq!(viewer.lines.len(), 1);
         assert_eq!(viewer.lines[0], "Test line 1");
+    }
+
+    #[test]
+    fn test_status_is_kept_as_a_state_and_labelled_per_language() {
+        let mut viewer = LogViewerState::new();
+        assert_eq!(
+            viewer.status.label(Lang::En),
+            "Idle (enter log file path and click Connect)"
+        );
+        let mut send = |m| {
+            viewer.handle_message(m);
+            (viewer.status.label(Lang::En), viewer.status.label(Lang::Ja))
+        };
+        let stream = LogViewerMessage::StreamMessageReceived;
+        let path = || "a.log".to_string();
+        for (message, en, ja) in [
+            (
+                LogViewerMessage::ConnectPressed,
+                "Connecting to 'job.log'...",
+                "'job.log' に接続中...",
+            ),
+            (
+                stream(LogStreamMessage::Connected {
+                    path: path(),
+                    file_exists: true,
+                }),
+                "Connected: watching 'a.log'",
+                "接続済み: 'a.log' を監視中",
+            ),
+            (
+                stream(LogStreamMessage::Connected {
+                    path: path(),
+                    file_exists: false,
+                }),
+                "Watching 'a.log' (waiting for file creation)",
+                "'a.log' を監視中 (ファイルの作成待ち)",
+            ),
+            (
+                stream(LogStreamMessage::Waiting { path: path() }),
+                "Waiting for 'a.log' to be created...",
+                "'a.log' の作成を待っています...",
+            ),
+            (
+                stream(LogStreamMessage::Lines(vec!["x".to_string()])),
+                "Watching 'job.log' (1 lines in buffer)",
+                "'job.log' を監視中 (バッファーに 1 行)",
+            ),
+            // エラーは、どちらの言語でも英語
+            (
+                stream(LogStreamMessage::Error("boom".to_string())),
+                "Error: boom",
+                "Error: boom",
+            ),
+            (
+                LogViewerMessage::ConnectionClosed,
+                "Stream closed / Disconnected",
+                "ストリーム終了 / 切断しました",
+            ),
+            (
+                LogViewerMessage::DisconnectPressed,
+                "Disconnected",
+                "切断しました",
+            ),
+        ] {
+            assert_eq!(send(message), (en.to_string(), ja.to_string()));
+        }
     }
 
     #[test]
@@ -550,7 +667,7 @@ mod ui_tests {
 
         fn inspect(&mut self, viewer: &LogViewerState, probe: &str) -> (f32, bool) {
             let cache = std::mem::take(&mut self.cache);
-            let view = viewer.view();
+            let view = viewer.view(Lang::En);
             let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
 
             let mut scroll_op = Selector::find(scrollable_metrics);
@@ -584,7 +701,7 @@ mod ui_tests {
         viewer.push_lines(make_lines(0, 500));
         assert!(viewer.auto_scroll);
 
-        let mut ui_on = iced_test::simulator(viewer.view());
+        let mut ui_on = iced_test::simulator(viewer.view(Lang::En));
         let first_on = ui_on.find("line 0").expect("line 0 exists");
         let last_on = ui_on.find("line 499").expect("line 499 exists");
         assert!(
@@ -600,7 +717,7 @@ mod ui_tests {
 
         viewer.auto_scroll = false;
         viewer.scroll_offset_y = 0.0;
-        let mut ui_off = iced_test::simulator(viewer.view());
+        let mut ui_off = iced_test::simulator(viewer.view(Lang::En));
         let first_off = ui_off.find("line 0").expect("line 0 exists");
         let last_off = ui_off.find("line 499").expect("line 499 exists");
         assert!(
@@ -621,7 +738,7 @@ mod ui_tests {
         viewer.push_lines(make_lines(0, 500));
 
         // 1. 下端にいるまま下向きにホイールを回しても ON のまま
-        let mut ui = iced_test::simulator(viewer.view());
+        let mut ui = iced_test::simulator(viewer.view(Lang::En));
         let (bounds, content_bounds, initial) = find_scrollable(&mut ui);
         let max_y = (content_bounds.height - bounds.height).max(0.0);
         assert!((initial.y - max_y.round()).abs() <= 1.0);
@@ -634,7 +751,7 @@ mod ui_tests {
         assert!(viewer.auto_scroll);
 
         // 2. 上向きにホイールを回すと Scrolled が出て自動で OFF になる
-        let mut ui = iced_test::simulator(viewer.view());
+        let mut ui = iced_test::simulator(viewer.view(Lang::En));
         ui.point_at(bounds.center());
         let _ = ui.simulate([wheel_lines_event(5.0)]);
         let messages: Vec<LogViewerMessage> = ui.into_messages().collect();
@@ -651,7 +768,7 @@ mod ui_tests {
         assert!(saved_y > 0.0 && max_y - saved_y > 200.0);
 
         // 3. 画面を作り直したとき（タブ移動や再表示）、OFF 表示と直前の offset が復元される
-        let mut ui_recreated = iced_test::simulator(viewer.view());
+        let mut ui_recreated = iced_test::simulator(viewer.view(Lang::En));
         assert!(ui_recreated.find("Auto Scroll: OFF").is_ok());
         let (_, _, restored) = find_scrollable(&mut ui_recreated);
         assert!((restored.y - saved_y.round()).abs() <= 1.0);

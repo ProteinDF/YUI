@@ -13,6 +13,7 @@ use yui_core::state::AppState;
 
 use crate::PaneKind;
 use crate::app::GroupId;
+use crate::i18n::{Lang, Msg, tr};
 use crate::text_editor_pane::DocumentId;
 use iced::widget::pane_grid::Axis;
 
@@ -32,12 +33,13 @@ pub enum PlotKind {
 impl PlotKind {
     pub const ALL: [PlotKind; 2] = [PlotKind::AtomPositions, PlotKind::Ramachandran];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            PlotKind::AtomPositions => "Plot: Atom Positions",
-            PlotKind::Ramachandran => "Ramachandran Plot",
-            PlotKind::Pytools => "Plot (pytools)",
-        }
+    pub fn label(self, lang: Lang) -> &'static str {
+        let msg = match self {
+            PlotKind::AtomPositions => Msg::PlotAtomPositions,
+            PlotKind::Ramachandran => Msg::RamachandranPlot,
+            PlotKind::Pytools => Msg::PlotPytools,
+        };
+        tr(lang, msg)
     }
 
     /// コマンドの引数に書く名前
@@ -91,21 +93,21 @@ pub enum ViewId {
 
 impl ViewId {
     /// タブやヘッダーに表示するユーザー向けラベル
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, lang: Lang) -> &'static str {
         match self {
-            ViewId::Viewport => "3D Viewport",
-            ViewId::Viewport2 => "3D Viewport 2",
-            ViewId::StructureTree => "Explorer / Playbook",
-            ViewId::NamedSelections => "Named Selections",
-            ViewId::RepresentationInspector => "Inspector",
-            ViewId::LogViewer => "Log Viewer",
-            ViewId::PythonConsole => "Python Console",
-            ViewId::Terminal => "Terminal",
-            ViewId::AiChat => "AI Chat",
-            ViewId::Document(_) => "Document",
-            ViewId::LegacyTextEditor => "Text Editor",
-            ViewId::ProjectTree => "Project",
-            ViewId::Plot(kind) => kind.label(),
+            ViewId::Viewport => tr(lang, Msg::Viewport3d),
+            ViewId::Viewport2 => tr(lang, Msg::Viewport3d2),
+            ViewId::StructureTree => tr(lang, Msg::ExplorerPlaybook),
+            ViewId::NamedSelections => tr(lang, Msg::NamedSelections),
+            ViewId::RepresentationInspector => tr(lang, Msg::Inspector),
+            ViewId::LogViewer => tr(lang, Msg::LogViewer),
+            ViewId::PythonConsole => tr(lang, Msg::PythonConsole),
+            ViewId::Terminal => tr(lang, Msg::Terminal),
+            ViewId::AiChat => tr(lang, Msg::AiChat),
+            ViewId::Document(_) => tr(lang, Msg::Document),
+            ViewId::LegacyTextEditor => tr(lang, Msg::TextEditor),
+            ViewId::ProjectTree => tr(lang, Msg::Project),
+            ViewId::Plot(kind) => kind.label(lang),
         }
     }
 }
@@ -2132,5 +2134,71 @@ mod tests {
         assert!(yaml.contains("ramachandran"));
         let loaded: PaneLayout = serde_yaml::from_str(&yaml).expect("parse");
         assert_eq!(loaded, views);
+    }
+
+    #[test]
+    fn view_and_pane_labels_translate_without_changing_saved_keys() {
+        let cases = [
+            (ViewId::Viewport, "3D Viewport", "3D ビュー"),
+            (ViewId::Viewport2, "3D Viewport 2", "3D ビュー 2"),
+            (
+                ViewId::StructureTree,
+                "Explorer / Playbook",
+                "エクスプローラー / Playbook",
+            ),
+            (ViewId::NamedSelections, "Named Selections", "名前付き選択"),
+            (
+                ViewId::RepresentationInspector,
+                "Inspector",
+                "インスペクター",
+            ),
+            (ViewId::LogViewer, "Log Viewer", "ログビューアー"),
+            (ViewId::PythonConsole, "Python Console", "Python コンソール"),
+            (ViewId::Terminal, "Terminal", "ターミナル"),
+            (ViewId::AiChat, "AI Chat", "AI チャット"),
+            (ViewId::Document(D1), "Document", "ドキュメント"),
+            (
+                ViewId::LegacyTextEditor,
+                "Text Editor",
+                "テキストエディター",
+            ),
+            (ViewId::ProjectTree, "Project", "プロジェクト"),
+            (
+                ViewId::Plot(PlotKind::AtomPositions),
+                "Plot: Atom Positions",
+                "グラフ: 原子の座標",
+            ),
+            (
+                ViewId::Plot(PlotKind::Ramachandran),
+                "Ramachandran Plot",
+                "Ramachandran プロット",
+            ),
+            (
+                ViewId::Plot(PlotKind::Pytools),
+                "Plot (pytools)",
+                "グラフ (pytools)",
+            ),
+        ];
+        for (view, en, ja) in cases {
+            assert_eq!(view.label(Lang::En), en);
+            assert_eq!(view.label(Lang::Ja), ja);
+        }
+
+        let panes = [
+            (
+                PaneKind::Left,
+                "left",
+                "Explorer / Playbook",
+                "エクスプローラー / Playbook",
+            ),
+            (PaneKind::Right, "right", "Inspector", "インスペクター"),
+            (PaneKind::Bottom, "bottom", "Bottom Panels", "下のパネル"),
+            (PaneKind::CENTER, "center", "Editor", "エディター"),
+        ];
+        for (pane, key, en, ja) in panes {
+            assert_eq!(pane.key(), key);
+            assert_eq!(pane.title(Lang::En), en);
+            assert_eq!(pane.title(Lang::Ja), ja);
+        }
     }
 }

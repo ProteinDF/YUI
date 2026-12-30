@@ -4,6 +4,7 @@
 //! `AppState.representations` の一覧表示、可視性トグル、表示形式（Kind）の変更、
 //! 配色（Color）の変更、追加・削除、およびコンテキストメニュー操作を提供する。
 
+use crate::i18n::{self, Lang, Msg, tr};
 use crate::ui_style::palette;
 use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, slider, text};
 use iced::{Alignment, Border, Element, Length, Padding};
@@ -130,20 +131,21 @@ pub fn toggle_interaction_kind(
 /// Representation一覧（Rightペイン）描画純粋関数
 pub fn view_representation_inspector<'a, Message: Clone + 'a>(
     representations: &'a [Representation],
+    lang: Lang,
     on_action: impl Fn(RepresentationAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     // 1. 上部ツールバー（ヘッダー・件数・+ Add ボタン）
     let header_bar = row![
-        text("Representations")
+        text(tr(lang, Msg::Representations))
             .size(13)
             .color(palette().text_secondary),
         Space::new().width(Length::Fixed(6.0)),
-        text(format!("({} items)", representations.len()))
+        text(i18n::items_count_label(lang, representations.len()))
             .size(11)
             .color(palette().text_faint),
         Space::new().width(Length::Fill),
         button(
-            text("+ Add")
+            text(tr(lang, Msg::AddRepresentation))
                 .size(11)
                 .wrapping(iced::widget::text::Wrapping::None)
         )
@@ -171,14 +173,14 @@ pub fn view_representation_inspector<'a, Message: Clone + 'a>(
     let content: Element<'a, Message> = if representations.is_empty() {
         container(
             column![
-                text("No representations")
+                text(tr(lang, Msg::NoRepresentations))
                     .size(13)
                     .color(palette().text_subtle),
                 Space::new().height(Length::Fixed(8.0)),
-                text("Click '+ Add' above to create one,")
+                text(tr(lang, Msg::NoRepresentationsHintAdd))
                     .size(11)
                     .color(palette().text_faint),
-                text("or right-click objects in 3D Viewport / Tree")
+                text(tr(lang, Msg::NoRepresentationsHintRightClick))
                     .size(11)
                     .color(palette().text_faint),
             ]
@@ -195,7 +197,7 @@ pub fn view_representation_inspector<'a, Message: Clone + 'a>(
         let mut list_column = column![].spacing(6);
 
         for (index, rep) in representations.iter().enumerate() {
-            list_column = list_column.push(render_representation_card(index, rep, on_action));
+            list_column = list_column.push(render_representation_card(index, rep, lang, on_action));
         }
 
         scrollable(list_column.padding(Padding::from([4, 6])))
@@ -214,6 +216,7 @@ pub fn view_representation_inspector<'a, Message: Clone + 'a>(
 fn render_representation_card<'a, Message: Clone + 'a>(
     index: usize,
     rep: &'a Representation,
+    lang: Lang,
     on_action: impl Fn(RepresentationAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     // 可視性トグルアイコン
@@ -266,12 +269,14 @@ fn render_representation_card<'a, Message: Clone + 'a>(
 
     // 2行目: Selection 要約
     let sel_summary = if rep.hides_atoms {
-        format!("{:?} (hides these atoms)", rep.selection)
+        i18n::hides_atoms_label(lang, &format!("{:?}", rep.selection))
     } else {
         format!("{:?}", rep.selection)
     };
     let sel_row = row![
-        text("Selection:").size(10).color(palette().text_subtle),
+        text(tr(lang, Msg::SelectionLabel))
+            .size(10)
+            .color(palette().text_subtle),
         Space::new().width(Length::Fixed(4.0)),
         text(sel_summary).size(10).color(palette().text_secondary),
     ]
@@ -312,13 +317,20 @@ fn render_representation_card<'a, Message: Clone + 'a>(
             }))
     };
 
+    // 表示方法の名前は、どの言語でも英語のまま。相互作用だけは訳す
+    let kind_name = if lang == Lang::Ja && rep.kind == RepresentationKind::Interaction {
+        tr(lang, Msg::Interactions).to_string()
+    } else {
+        format!("{:?}", rep.kind)
+    };
+
     let kind_row = column![
         row![
-            text("Kind:").size(10).color(palette().text_subtle),
-            Space::new().width(Length::Fixed(4.0)),
-            text(format!("{:?}", rep.kind))
+            text(tr(lang, Msg::KindLabel))
                 .size(10)
-                .color(palette().text_value),
+                .color(palette().text_subtle),
+            Space::new().width(Length::Fixed(4.0)),
+            text(kind_name).size(10).color(palette().text_value),
         ]
         .align_y(Alignment::Center),
         row![
@@ -328,7 +340,7 @@ fn render_representation_card<'a, Message: Clone + 'a>(
             kind_btn(RepresentationKind::Licorice, "Licorice"),
             kind_btn(RepresentationKind::Line, "Line"),
             kind_btn(RepresentationKind::Surface, "Surface"),
-            kind_btn(RepresentationKind::Interaction, "Interactions"),
+            kind_btn(RepresentationKind::Interaction, tr(lang, Msg::Interactions)),
         ]
         .spacing(3)
         .wrap(),
@@ -375,22 +387,24 @@ fn render_representation_card<'a, Message: Clone + 'a>(
 
         let row_widget = column![
             row![
-                text("Types:").size(10).color(palette().text_subtle),
+                text(tr(lang, Msg::TypesLabel))
+                    .size(10)
+                    .color(palette().text_subtle),
                 Space::new().width(Length::Fixed(4.0)),
                 text(if rep.interaction_kinds.is_empty() {
-                    "All (4 kinds)".to_string()
+                    tr(lang, Msg::AllInteractionKinds).to_string()
                 } else {
-                    format!("{} active", rep.interaction_kinds.len())
+                    i18n::active_kinds_label(lang, rep.interaction_kinds.len())
                 })
                 .size(10)
                 .color(palette().text_value),
             ]
             .align_y(Alignment::Center),
             row![
-                toggle_btn(InteractionKind::HydrogenBond, "H-bond"),
-                toggle_btn(InteractionKind::SaltBridge, "Salt bridge"),
+                toggle_btn(InteractionKind::HydrogenBond, tr(lang, Msg::HydrogenBond)),
+                toggle_btn(InteractionKind::SaltBridge, tr(lang, Msg::SaltBridge)),
                 toggle_btn(InteractionKind::ChPi, "CH-π"),
-                toggle_btn(InteractionKind::Disulfide, "Disulfide"),
+                toggle_btn(InteractionKind::Disulfide, tr(lang, Msg::Disulfide)),
             ]
             .spacing(3)
             .wrap(),
@@ -403,13 +417,16 @@ fn render_representation_card<'a, Message: Clone + 'a>(
     };
 
     // 4行目: Color 選択ボタン群
-    let color_name = match rep.color {
-        ColorScheme::Element => "Element",
-        ColorScheme::Chain => "Chain",
-        ColorScheme::Residue => "Residue",
-        ColorScheme::SecondaryStructure => "SecondaryStructure",
-        ColorScheme::Uniform(_) => "Uniform",
-    };
+    let color_name = tr(
+        lang,
+        match rep.color {
+            ColorScheme::Element => Msg::Element,
+            ColorScheme::Chain => Msg::Chain,
+            ColorScheme::Residue => Msg::Residue,
+            ColorScheme::SecondaryStructure => Msg::SecondaryStructure,
+            ColorScheme::Uniform(_) => Msg::Uniform,
+        },
+    );
 
     let color_btn = |scheme: ColorScheme, label: &'static str| {
         let is_active = std::mem::discriminant(&rep.color) == std::mem::discriminant(&scheme);
@@ -447,17 +464,22 @@ fn render_representation_card<'a, Message: Clone + 'a>(
 
     let color_row = column![
         row![
-            text("Color:").size(10).color(palette().text_subtle),
+            text(tr(lang, Msg::ColorLabel))
+                .size(10)
+                .color(palette().text_subtle),
             Space::new().width(Length::Fixed(4.0)),
             text(color_name).size(10).color(palette().text_value),
         ]
         .align_y(Alignment::Center),
         row![
-            color_btn(ColorScheme::Element, "Element"),
-            color_btn(ColorScheme::Chain, "Chain"),
-            color_btn(ColorScheme::Residue, "Residue"),
+            color_btn(ColorScheme::Element, tr(lang, Msg::Element)),
+            color_btn(ColorScheme::Chain, tr(lang, Msg::Chain)),
+            color_btn(ColorScheme::Residue, tr(lang, Msg::Residue)),
             color_btn(ColorScheme::SecondaryStructure, "SS"),
-            color_btn(ColorScheme::Uniform([1.0, 0.85, 0.1, 1.0]), "Uniform"),
+            color_btn(
+                ColorScheme::Uniform([1.0, 0.85, 0.1, 1.0]),
+                tr(lang, Msg::Uniform),
+            ),
         ]
         .spacing(3)
         .wrap(),
@@ -471,7 +493,9 @@ fn render_representation_card<'a, Message: Clone + 'a>(
     card_column = card_column.push(color_row);
     if kind_uses_opacity(rep.kind) {
         let opacity_row = row![
-            text("Opacity:").size(10).color(palette().text_subtle),
+            text(tr(lang, Msg::OpacityLabel))
+                .size(10)
+                .color(palette().text_subtle),
             slider(0.0..=1.0, rep.opacity, move |v| on_action(
                 RepresentationAction::ChangeOpacity { index, opacity: v }
             ))
@@ -537,7 +561,8 @@ mod tests {
     #[test]
     fn test_inspector_empty_state() {
         let reps: Vec<Representation> = Vec::new();
-        let _elem: Element<'_, RepresentationAction> = view_representation_inspector(&reps, |a| a);
+        let _elem: Element<'_, RepresentationAction> =
+            view_representation_inspector(&reps, Lang::En, |a| a);
     }
 
     #[test]
@@ -568,7 +593,8 @@ mod tests {
             ]),
         ];
 
-        let _elem: Element<'_, RepresentationAction> = view_representation_inspector(&reps, |a| a);
+        let _elem: Element<'_, RepresentationAction> =
+            view_representation_inspector(&reps, Lang::Ja, |a| a);
     }
 
     #[test]

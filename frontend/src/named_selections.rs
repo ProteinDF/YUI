@@ -1,3 +1,4 @@
+use crate::i18n::{self, Lang, Msg, tr};
 use crate::ui_style::palette;
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Border, Element, Length, Padding};
@@ -32,10 +33,13 @@ pub fn generate_unique_selection_name(named_selections: &BTreeMap<String, Select
 pub fn view_named_selections<'a, Message: Clone + 'a>(
     named_selections: &'a BTreeMap<String, Selector>,
     draft: Option<&'a (String, String)>,
+    lang: Lang,
     on_action: impl Fn(NamedSelectionAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     // 1. ヘッダーツールバー
-    let title = text("Named Selections").size(14).color(palette().text);
+    let title = text(tr(lang, Msg::NamedSelections))
+        .size(14)
+        .color(palette().text);
     let count_badge = container(
         text(format!("{}", named_selections.len()))
             .size(11)
@@ -59,11 +63,11 @@ pub fn view_named_selections<'a, Message: Clone + 'a>(
     let body: Element<'a, Message> = if named_selections.is_empty() {
         container(
             column![
-                text("No named selections yet.")
+                text(tr(lang, Msg::NoNamedSelections))
                     .size(12)
                     .color(palette().text_secondary),
                 Space::new().height(Length::Fixed(4.0)),
-                text("Right-click a structure tree node or 3D atom and choose \"Save as Named Selection\" to create one.")
+                text(tr(lang, Msg::NamedSelectionHint))
                     .size(11)
                     .color(palette().text_subtle),
             ]
@@ -76,7 +80,7 @@ pub fn view_named_selections<'a, Message: Clone + 'a>(
         let mut list_col = column![].spacing(6).width(Length::Fill);
 
         for (name, selector) in named_selections {
-            let item_card = view_selection_card(name, selector, draft, on_action);
+            let item_card = view_selection_card(name, selector, draft, lang, on_action);
             list_col = list_col.push(item_card);
         }
 
@@ -102,6 +106,7 @@ fn view_selection_card<'a, Message: Clone + 'a>(
     name: &'a str,
     selector: &'a Selector,
     draft: Option<&'a (String, String)>,
+    lang: Lang,
     on_action: impl Fn(NamedSelectionAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     // 1. 名前入力・編集欄（編集中ドラフトがあればそちらを優先表示）
@@ -110,7 +115,7 @@ fn view_selection_card<'a, Message: Clone + 'a>(
 
     let name_key = name.to_string();
     let name_for_commit = name.to_string();
-    let name_input = text_input("Selection name...", display_val)
+    let name_input = text_input(tr(lang, Msg::SelectionNamePlaceholder), display_val)
         .size(12)
         .padding(Padding::from([3, 6]))
         .on_input(move |new_val| {
@@ -124,7 +129,7 @@ fn view_selection_card<'a, Message: Clone + 'a>(
         }));
 
     // 2. Apply ボタン（ハイライト）
-    let apply_btn = button(text("Apply").size(11))
+    let apply_btn = button(text(tr(lang, Msg::Apply)).size(11))
         .padding(Padding::from([3, 8]))
         .style(|_theme, status| {
             let bg = match status {
@@ -174,7 +179,7 @@ fn view_selection_card<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     // 4. セレクタ要約表示
-    let summary = format_selector_summary(selector);
+    let summary = format_selector_summary(selector, lang);
     let summary_text = text(summary).size(10).color(palette().text_subtle);
 
     let card_content = column![top_row, summary_text]
@@ -196,29 +201,31 @@ fn view_selection_card<'a, Message: Clone + 'a>(
 }
 
 /// セレクタの要約ラベルを生成
-fn format_selector_summary(selector: &Selector) -> String {
+fn format_selector_summary(selector: &Selector, lang: Lang) -> String {
+    // 「見出し: 値」の形にする
+    let labeled = |msg: Msg, value: String| format!("{}: {value}", tr(lang, msg));
     match selector {
-        Selector::All => "All atoms".to_string(),
-        Selector::None => "No atoms".to_string(),
+        Selector::All => tr(lang, Msg::AllAtoms).to_string(),
+        Selector::None => tr(lang, Msg::NoAtoms).to_string(),
         Selector::AtomIds(ids) => {
             if ids.len() <= 3 {
-                format!("Atom IDs: {:?}", ids)
+                labeled(Msg::AtomIds, format!("{ids:?}"))
             } else {
-                format!("Atom IDs: {} atoms ({:?}...)", ids.len(), &ids[..3])
+                i18n::many_atom_ids_label(lang, ids.len(), &ids[..3])
             }
         }
-        Selector::Symbol(symbols) => format!("Element: {}", symbols.join(", ")),
-        Selector::Name(names) => format!("Name: {}", names.join(", ")),
-        Selector::ResidueName(names) => format!("Residue: {}", names.join(", ")),
+        Selector::Symbol(symbols) => labeled(Msg::Element, symbols.join(", ")),
+        Selector::Name(names) => labeled(Msg::AtomName, names.join(", ")),
+        Selector::ResidueName(names) => labeled(Msg::Residue, names.join(", ")),
         Selector::ResidueRange { chain, start, end } => {
             let ch = chain.as_deref().unwrap_or("*");
-            format!("Range: /{ch}/{start}..{end}")
+            labeled(Msg::Range, format!("/{ch}/{start}..{end}"))
         }
-        Selector::PathWildcard(p) => format!("Wildcard: {p}"),
-        Selector::PathRegex(r) => format!("Regex: {r}"),
-        Selector::And(subs) => format!("AND ({} rules)", subs.len()),
-        Selector::Or(subs) => format!("OR ({} rules)", subs.len()),
-        Selector::Not { inner } => format!("NOT ({})", format_selector_summary(inner)),
+        Selector::PathWildcard(p) => labeled(Msg::Wildcard, p.to_string()),
+        Selector::PathRegex(r) => labeled(Msg::Regex, r.to_string()),
+        Selector::And(subs) => i18n::rules_label(lang, "AND", subs.len()),
+        Selector::Or(subs) => i18n::rules_label(lang, "OR", subs.len()),
+        Selector::Not { inner } => format!("NOT ({})", format_selector_summary(inner, lang)),
     }
 }
 
@@ -228,17 +235,26 @@ mod tests {
 
     #[test]
     fn test_format_selector_summary() {
-        assert_eq!(format_selector_summary(&Selector::All), "All atoms");
-        assert_eq!(
-            format_selector_summary(&Selector::AtomIds(vec![1, 2])),
-            "Atom IDs: [1, 2]"
-        );
-        assert_eq!(
-            format_selector_summary(&Selector::Not {
-                inner: Box::new(Selector::Symbol(vec!["C".to_string()]))
-            }),
-            "NOT (Element: C)"
-        );
+        let not_carbon = Selector::Not {
+            inner: Box::new(Selector::Symbol(vec!["C".to_string()])),
+        };
+        for (selector, en, ja) in [
+            (Selector::All, "All atoms", "すべての原子"),
+            (
+                Selector::AtomIds(vec![1, 2]),
+                "Atom IDs: [1, 2]",
+                "原子 ID: [1, 2]",
+            ),
+            (
+                Selector::AtomIds(vec![1, 2, 3, 4]),
+                "Atom IDs: 4 atoms ([1, 2, 3]...)",
+                "原子 ID: 4 原子 ([1, 2, 3]...)",
+            ),
+            (not_carbon, "NOT (Element: C)", "NOT (元素: C)"),
+        ] {
+            assert_eq!(format_selector_summary(&selector, Lang::En), en);
+            assert_eq!(format_selector_summary(&selector, Lang::Ja), ja);
+        }
     }
 
     #[test]
@@ -255,7 +271,7 @@ mod tests {
     fn test_named_selections_empty_view() {
         let map = BTreeMap::new();
         let _element: Element<'_, NamedSelectionAction> =
-            view_named_selections(&map, None, |action| action);
+            view_named_selections(&map, None, Lang::En, |action| action);
     }
 
     #[test]
@@ -270,6 +286,6 @@ mod tests {
         );
         let draft = ("site_a".to_string(), "active_site".to_string());
         let _element: Element<'_, NamedSelectionAction> =
-            view_named_selections(&map, Some(&draft), |action| action);
+            view_named_selections(&map, Some(&draft), Lang::Ja, |action| action);
     }
 }

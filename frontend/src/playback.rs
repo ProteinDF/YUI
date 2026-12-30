@@ -33,14 +33,6 @@ pub enum LoopMode {
 }
 
 impl LoopMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            LoopMode::Once => "Once",
-            LoopMode::Repeat => "Repeat",
-            LoopMode::PingPong => "Ping-pong",
-        }
-    }
-
     /// コマンドの引数に使う名前
     pub fn as_str(self) -> &'static str {
         match self {

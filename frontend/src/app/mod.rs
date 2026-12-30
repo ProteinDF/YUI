@@ -20,6 +20,7 @@ use std::path::PathBuf;
 
 use crate::context_menu::{self, ContextMenuTarget};
 use crate::file_open_dispatch::FileOpenHandler;
+use crate::i18n::{Msg, tr};
 use crate::log_viewer;
 use crate::menu::{self, MenuTarget};
 use crate::menu_bar::{self, MenuAction, MenuCategory};
@@ -988,8 +989,8 @@ impl Yui {
                 .documents
                 .get(id)
                 .map(|d| d.tab_label())
-                .unwrap_or_else(|| "(closed)".to_string()),
-            other => other.label().to_string(),
+                .unwrap_or_else(|| tr(self.lang, Msg::ClosedTab).to_string()),
+            other => other.label(self.lang).to_string(),
         }
     }
 
@@ -1769,10 +1770,12 @@ impl Yui {
         } else {
             // 何も読み込まれていないときは、開き方の案内を分子図の上に重ねる
             let hint = container(
-                text(NO_STRUCTURE_HINT)
+                text(tr(self.lang, Msg::NoStructureHint))
                     .size(14)
+                    .center()
                     .color(crate::ui_style::palette().text_subtle),
             )
+            .padding(16)
             .center(Fill);
             iced::widget::stack![viewport_widget, hint]
                 .width(Fill)
@@ -1839,7 +1842,7 @@ impl Yui {
     fn view_playback_bar(&self) -> Option<Element<'_, Message>> {
         let current = self.current_frame();
         let label = match &self.trajectory {
-            Some(t) => Some(format!("step {}", t.step)),
+            Some(t) => Some(crate::i18n::step_label(self.lang, t.step)),
             None => current
                 .and_then(|i| self.model_atom_ranges.get(i))
                 .map(|r| r.model_key.clone()),
@@ -1854,6 +1857,7 @@ impl Yui {
                 fps: self.playback.fps,
                 loop_mode: self.playback.loop_mode,
             },
+            self.lang,
             Message::PlaybackControl,
         )
     }
@@ -1873,16 +1877,19 @@ impl Yui {
                 self.state.atom_group.as_ref(),
                 &self.state.secondary_structure_map,
                 self.state.active_model.as_deref(),
+                self.lang,
                 Message::StructureTreeAction,
             ),
             ViewId::NamedSelections => view_named_selections(
                 &self.state.named_selections,
                 self.renaming_selection.as_ref(),
+                self.lang,
                 Message::NamedSelectionAction,
             ),
             ViewId::RepresentationInspector => {
                 let inspector = view_representation_inspector(
                     &self.state.representations,
+                    self.lang,
                     Message::RepresentationAction,
                 );
                 match &self.cube {
@@ -1899,23 +1906,27 @@ impl Yui {
                     None => inspector,
                 }
             }
-            ViewId::LogViewer => self.log_viewer.view().map(Message::LogViewerMsg),
-            ViewId::PythonConsole => container(text(
-                "Python Console (Phase 3 Native / WASM-ready Console - Coming soon)",
-            ))
-            .padding(10)
-            .into(),
-            ViewId::Terminal => self.terminal_pane.view().map(Message::TerminalPaneMsg),
-            ViewId::AiChat => container(text("AI Chat (Phase 6b Assistant - Coming soon)"))
+            ViewId::LogViewer => self.log_viewer.view(self.lang).map(Message::LogViewerMsg),
+            ViewId::PythonConsole => container(text(tr(self.lang, Msg::PythonConsoleComingSoon)))
+                .padding(10)
+                .into(),
+            ViewId::Terminal => self
+                .terminal_pane
+                .view(self.lang)
+                .map(Message::TerminalPaneMsg),
+            ViewId::AiChat => container(text(tr(self.lang, Msg::AiChatComingSoon)))
                 .padding(10)
                 .into(),
             ViewId::Document(id) => match self.documents.get(id) {
-                Some(doc) => text_editor_pane::view_document(doc).map(Message::Editor),
-                None => text("This file has been closed.").size(12).into(),
+                Some(doc) => text_editor_pane::view_document(doc, self.lang).map(Message::Editor),
+                None => text(tr(self.lang, Msg::FileClosed)).size(12).into(),
             },
             // 古いワークスペースの 1 つだけのエディタのタブ。読み込み時に取り除くので、通常は表示されない。
             ViewId::LegacyTextEditor => text("").into(),
-            ViewId::ProjectTree => self.project_tree.view().map(Message::ProjectTreePaneMsg),
+            ViewId::ProjectTree => self
+                .project_tree
+                .view(self.lang)
+                .map(Message::ProjectTreePaneMsg),
             ViewId::Plot(kind) => self.plot_view(kind),
         }
     }
@@ -2007,16 +2018,22 @@ impl Yui {
             // タブのないペインには、案内を出す（ビューポートを、ここでもう 1 つ描画しないこと）。
             // エディタのグループ（タブをほかへ移した）と、ドック（タブをすべてほかへ移した）。
             if pane_state.views.is_empty() {
-                let message = if is_group {
-                    "No file open. Use File > Open Text File... or open a file from the Project tab."
+                let msg = if is_group {
+                    Msg::NoFileOpenHint
                 } else {
-                    "Drag a tab here."
+                    Msg::EmptyDockHint
                 };
-                let hint = container(text(message).size(13)).center(Fill);
+                let hint = container(text(tr(self.lang, msg)).size(13).center())
+                    .padding(12)
+                    .center(Fill);
                 let palette = crate::ui_style::palette();
-                let title_bar = pane_grid::TitleBar::new(text(kind.title()).size(12))
-                    .padding([4, 8])
-                    .style(move |_theme| crate::ui_style::pane_title_style(&palette));
+                let title_bar = pane_grid::TitleBar::new(
+                    text(kind.title(self.lang))
+                        .size(12)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .padding([4, 8])
+                .style(move |_theme| crate::ui_style::pane_title_style(&palette));
                 return pane_grid::Content::new(self.with_tab_drop_layer(*kind, hint.into()))
                     .title_bar(title_bar)
                     .style(move |_theme| crate::ui_style::pane_body_style(&palette));
@@ -2044,12 +2061,16 @@ impl Yui {
             // 中央の領域は、表示しているビューの名前を見出しにする（タブで 3D Viewport / Text Editor を切り替えるため）
             let title = match kind {
                 PaneKind::Group(_) => self.view_label(active),
-                _ => kind.title().to_string(),
+                _ => kind.title(self.lang).to_string(),
             };
             let palette = crate::ui_style::palette();
-            let title_bar = pane_grid::TitleBar::new(text(title).size(12))
-                .padding([4, 8])
-                .style(move |_theme| crate::ui_style::pane_title_style(&palette));
+            let title_bar = pane_grid::TitleBar::new(
+                text(title)
+                    .size(12)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .padding([4, 8])
+            .style(move |_theme| crate::ui_style::pane_title_style(&palette));
 
             pane_grid::Content::new(content)
                 .title_bar(title_bar)
@@ -2294,9 +2315,13 @@ impl Yui {
         let [x, y] = self.cursor_position;
         let palette = crate::ui_style::palette();
         let ui = crate::ui_style::ui_settings();
-        let ghost = container(text(label).size(ui.tab_font_size))
-            .padding([4, 10])
-            .style(move |_theme| crate::ui_style::tab_drag_ghost_style(&palette));
+        let ghost = container(
+            text(label)
+                .size(ui.tab_font_size)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .padding([4, 10])
+        .style(move |_theme| crate::ui_style::tab_drag_ghost_style(&palette));
         iced::widget::pin(ghost)
             .position(iced::Point::new(
                 x + TAB_DRAG_GHOST_OFFSET[0],
@@ -2345,10 +2370,6 @@ fn dim_modal(content: Element<'_, Message>) -> Element<'_, Message> {
             }),
     )
 }
-
-/// 何も読み込まれていないときに、中央の分子図に表示する案内
-pub(super) const NO_STRUCTURE_HINT: &str =
-    "No structure loaded. Open a file from the Project tab or File > Open.";
 
 /// 表示する構造があるか。
 ///
