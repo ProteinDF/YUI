@@ -7,6 +7,8 @@ use iced::widget::{button, column, container, row, scrollable, text, text_input}
 use iced::{Element, Fill, Length};
 use serde::{Deserialize, Serialize};
 
+use crate::log_follow::LogFollow;
+
 /// ログストリーミングメッセージ（backend と共通仕様）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
@@ -18,7 +20,7 @@ pub enum LogStreamMessage {
 }
 
 /// ログビューワーの UI メッセージ
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LogViewerMessage {
     PathInputChanged(String),
     ConnectPressed,
@@ -26,6 +28,7 @@ pub enum LogViewerMessage {
     FilterChanged(String),
     ToggleAutoScroll,
     ClearPressed,
+    Scrolled { offset_y: f32, max_y: f32 },
     StreamMessageReceived(LogStreamMessage),
     ConnectionClosed,
 }
@@ -40,6 +43,7 @@ pub struct LogViewerState {
     pub max_lines: usize,
     pub filter: String,
     pub auto_scroll: bool,
+    pub scroll_offset_y: f32,
     pub path_input: String,
     pub active_log_path: Option<String>,
     pub status_text: String,
@@ -61,6 +65,7 @@ impl Default for LogViewerState {
             max_lines: DEFAULT_MAX_LOG_LINES,
             filter: String::new(),
             auto_scroll: true,
+            scroll_offset_y: 0.0,
             path_input: String::from("job.log"),
             active_log_path: None,
             status_text: String::from("Idle (enter log file path and click Connect)"),
@@ -120,6 +125,7 @@ impl LogViewerState {
 
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.scroll_offset_y = 0.0;
     }
 
     /// フィルタ文字列に一致する行のイテレータ
@@ -178,6 +184,12 @@ impl LogViewerState {
             }
             LogViewerMessage::ClearPressed => {
                 self.clear();
+            }
+            LogViewerMessage::Scrolled { offset_y, max_y } => {
+                self.scroll_offset_y = offset_y.max(0.0);
+                if self.auto_scroll && max_y.max(0.0) - self.scroll_offset_y > 1.0 {
+                    self.auto_scroll = false;
+                }
             }
             LogViewerMessage::StreamMessageReceived(stream_msg) => match stream_msg {
                 LogStreamMessage::Connected { path, file_exists } => {
@@ -268,9 +280,20 @@ impl LogViewerState {
 
         let log_content = container(log_column).width(Fill).padding(6);
 
-        let scroll_view = scrollable(log_content).width(Fill).height(Fill);
+        let scroll_view = scrollable(log_content)
+            .width(Fill)
+            .height(Fill)
+            .on_scroll(|viewport| {
+                let offset_y = viewport.absolute_offset().y;
+                let content_h = viewport.content_bounds().height;
+                let bounds_h = viewport.bounds().height;
+                let max_y = (content_h - bounds_h).max(0.0);
+                LogViewerMessage::Scrolled { offset_y, max_y }
+            });
 
-        column![container(toolbar).padding([6, 8]), scroll_view]
+        let follow_view = LogFollow::new(scroll_view, self.auto_scroll, self.scroll_offset_y);
+
+        column![container(toolbar).padding([6, 8]), follow_view]
             .spacing(2)
             .width(Fill)
             .height(Fill)
@@ -356,6 +379,53 @@ mod tests {
         assert_eq!(viewer.lines[0], "Test line 1");
     }
 
+    #[test]
+    fn test_handle_scrolled_and_clear() {
+        let mut viewer = LogViewerState::new();
+        let lines = vec!["line 1".to_string(), "line 2".to_string()];
+        viewer.push_lines(lines);
+        assert!(viewer.auto_scroll);
+        assert_eq!(viewer.scroll_offset_y, 0.0);
+
+        // 下端（差が 1.0 以下）にいるままの通知では Auto Scroll ON を保つ
+        viewer.handle_message(LogViewerMessage::Scrolled {
+            offset_y: 400.0,
+            max_y: 400.0,
+        });
+        assert!(viewer.auto_scroll);
+        assert_eq!(viewer.scroll_offset_y, 400.0);
+
+        viewer.handle_message(LogViewerMessage::Scrolled {
+            offset_y: 399.2,
+            max_y: 400.0,
+        });
+        assert!(viewer.auto_scroll);
+        assert_eq!(viewer.scroll_offset_y, 399.2);
+
+        // 上へスクロール（max_y - offset_y > 1.0）すると自動で OFF になり、offset が保存される
+        viewer.handle_message(LogViewerMessage::Scrolled {
+            offset_y: 250.0,
+            max_y: 400.0,
+        });
+        assert!(!viewer.auto_scroll);
+        assert_eq!(viewer.scroll_offset_y, 250.0);
+
+        // 下端へ戻しても自動では ON に戻らない
+        viewer.handle_message(LogViewerMessage::Scrolled {
+            offset_y: 400.0,
+            max_y: 400.0,
+        });
+        assert!(!viewer.auto_scroll);
+        assert_eq!(viewer.scroll_offset_y, 400.0);
+
+        // トグルで ON に戻り、Clear で保存済み offset が 0 に戻る
+        viewer.handle_message(LogViewerMessage::ToggleAutoScroll);
+        assert!(viewer.auto_scroll);
+        viewer.handle_message(LogViewerMessage::ClearPressed);
+        assert!(viewer.lines.is_empty());
+        assert_eq!(viewer.scroll_offset_y, 0.0);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_local_open_reopen_disconnect_reconnect_and_switch_to_backend() {
@@ -413,5 +483,246 @@ mod tests {
         assert_eq!(viewer.lines, vec!["backend job line".to_string()]);
         assert_eq!(viewer.active_log_path.as_deref(), Some("other.log"));
         assert!(viewer.active_local_target().is_none());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod ui_tests {
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{Operation, operation};
+    use iced_test::Selector;
+    use iced_test::runtime::user_interface::{Cache, UserInterface};
+    use iced_test::selector::Candidate;
+
+    use super::*;
+
+    fn make_lines(start: usize, end: usize) -> Vec<String> {
+        (start..end).map(|i| format!("line {i}")).collect()
+    }
+
+    fn scrollable_metrics(
+        candidate: Candidate<'_>,
+    ) -> Option<(iced::Rectangle, iced::Rectangle, iced::Vector)> {
+        match candidate {
+            Candidate::Scrollable {
+                bounds,
+                content_bounds,
+                translation,
+                ..
+            } => Some((bounds, content_bounds, translation)),
+            _ => None,
+        }
+    }
+
+    fn find_scrollable(
+        ui: &mut iced_test::Simulator<'_, LogViewerMessage>,
+    ) -> (iced::Rectangle, iced::Rectangle, iced::Vector) {
+        ui.find(scrollable_metrics).expect("scrollable exists")
+    }
+
+    fn wheel_lines_event(y: f32) -> iced::Event {
+        use iced::mouse::{Event as MouseEvent, ScrollDelta};
+        let delta = ScrollDelta::Lines { x: 0.0, y };
+        iced::Event::Mouse(MouseEvent::WheelScrolled { delta })
+    }
+
+    struct UiHarness {
+        renderer: iced::Renderer,
+        cache: Cache,
+        size: iced::Size,
+    }
+
+    impl UiHarness {
+        fn new(size: iced::Size) -> Self {
+            use iced::futures::executor::block_on;
+            let settings = iced::Settings::default();
+            let font = iced::Font::with_name("Fira Sans");
+            let text_size = settings.default_text_size;
+            let backend = std::env::var("ICED_TEST_BACKEND").ok();
+            let future = iced::Renderer::new(font, text_size, backend.as_deref());
+            let renderer = block_on(future).expect("headless renderer");
+            Self {
+                renderer,
+                cache: Cache::new(),
+                size,
+            }
+        }
+
+        fn inspect(&mut self, viewer: &LogViewerState, probe: &str) -> (f32, bool) {
+            let cache = std::mem::take(&mut self.cache);
+            let view = viewer.view();
+            let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
+
+            let mut scroll_op = Selector::find(scrollable_metrics);
+            let mut boxed = operation::black_box(&mut scroll_op);
+            ui.operate(&self.renderer, &mut boxed);
+            drop(boxed);
+            let translation_y = match scroll_op.finish() {
+                operation::Outcome::Some(Some((_, _, translation))) => translation.y,
+                other => panic!("scrollable not found: {other:?}"),
+            };
+
+            let mut text_op = Selector::find(probe);
+            let mut boxed = operation::black_box(&mut text_op);
+            ui.operate(&self.renderer, &mut boxed);
+            drop(boxed);
+            let line_visible = match text_op.finish() {
+                operation::Outcome::Some(Some(found)) => found.visible_bounds().is_some(),
+                _ => false,
+            };
+
+            self.cache = ui.into_cache();
+            (translation_y, line_visible)
+        }
+    }
+
+    #[test]
+    fn test_simulator_500_lines_auto_scroll_on_shows_bottom_and_off_shows_top() {
+        let _gpu = crate::test_gpu::lock();
+
+        let mut viewer = LogViewerState::new();
+        viewer.push_lines(make_lines(0, 500));
+        assert!(viewer.auto_scroll);
+
+        let mut ui_on = iced_test::simulator(viewer.view());
+        let first_on = ui_on.find("line 0").expect("line 0 exists");
+        let last_on = ui_on.find("line 499").expect("line 499 exists");
+        assert!(
+            last_on.visible_bounds().is_some(),
+            "last line must be visible when Auto Scroll is ON"
+        );
+        assert!(
+            first_on.visible_bounds().is_none(),
+            "first line must be scrolled out of view when Auto Scroll is ON"
+        );
+        // ui_on は viewer を借用しているので、以降で viewer を書き換える前に解放する
+        drop(ui_on);
+
+        viewer.auto_scroll = false;
+        viewer.scroll_offset_y = 0.0;
+        let mut ui_off = iced_test::simulator(viewer.view());
+        let first_off = ui_off.find("line 0").expect("line 0 exists");
+        let last_off = ui_off.find("line 499").expect("line 499 exists");
+        assert!(
+            first_off.visible_bounds().is_some(),
+            "first line must be visible when Auto Scroll is OFF at offset 0"
+        );
+        assert!(
+            last_off.visible_bounds().is_none(),
+            "last line must not be visible when Auto Scroll is OFF at offset 0"
+        );
+    }
+
+    #[test]
+    fn test_wheel_scroll_up_disables_auto_scroll_and_recreate_restores_offset() {
+        let _gpu = crate::test_gpu::lock();
+
+        let mut viewer = LogViewerState::new();
+        viewer.push_lines(make_lines(0, 500));
+
+        // 1. 下端にいるまま下向きにホイールを回しても ON のまま
+        let mut ui = iced_test::simulator(viewer.view());
+        let (bounds, content_bounds, initial) = find_scrollable(&mut ui);
+        let max_y = (content_bounds.height - bounds.height).max(0.0);
+        assert!((initial.y - max_y.round()).abs() <= 1.0);
+
+        ui.point_at(bounds.center());
+        let _ = ui.simulate([wheel_lines_event(-3.0)]);
+        for msg in ui.into_messages() {
+            viewer.handle_message(msg);
+        }
+        assert!(viewer.auto_scroll);
+
+        // 2. 上向きにホイールを回すと Scrolled が出て自動で OFF になる
+        let mut ui = iced_test::simulator(viewer.view());
+        ui.point_at(bounds.center());
+        let _ = ui.simulate([wheel_lines_event(5.0)]);
+        let messages: Vec<LogViewerMessage> = ui.into_messages().collect();
+        let saw_scrolled = messages.iter().any(|m| match m {
+            LogViewerMessage::Scrolled { offset_y, max_y } => *max_y - *offset_y > 200.0,
+            _ => false,
+        });
+        assert!(saw_scrolled);
+        for msg in messages {
+            viewer.handle_message(msg);
+        }
+        assert!(!viewer.auto_scroll);
+        let saved_y = viewer.scroll_offset_y;
+        assert!(saved_y > 0.0 && max_y - saved_y > 200.0);
+
+        // 3. 画面を作り直したとき（タブ移動や再表示）、OFF 表示と直前の offset が復元される
+        let mut ui_recreated = iced_test::simulator(viewer.view());
+        assert!(ui_recreated.find("Auto Scroll: OFF").is_ok());
+        let (_, _, restored) = find_scrollable(&mut ui_recreated);
+        assert!((restored.y - saved_y.round()).abs() <= 1.0);
+        let last = ui_recreated.find("line 499").expect("line 499 exists");
+        assert!(last.visible_bounds().is_none());
+
+        // 4. 下端へ戻しても自動で ON には戻らない
+        ui_recreated.point_at(bounds.center());
+        let _ = ui_recreated.simulate([wheel_lines_event(-20.0)]);
+        for msg in ui_recreated.into_messages() {
+            viewer.handle_message(msg);
+        }
+        assert!(!viewer.auto_scroll);
+    }
+
+    #[test]
+    fn test_persistent_tree_follow_pause_append_and_resume() {
+        let _gpu = crate::test_gpu::lock();
+        let mut harness = UiHarness::new(iced::Size::new(800.0, 400.0));
+
+        let mut viewer = LogViewerState::new();
+        viewer.max_lines = 350;
+        viewer.push_lines(make_lines(0, 200));
+
+        // 初期状態（ON）: 末尾が見える
+        let (y_initial, vis) = harness.inspect(&viewer, "line 199");
+        assert!(vis);
+        assert!(y_initial > 0.0);
+
+        // ON のまま行追加 → 末尾へ追従する
+        viewer.push_lines(make_lines(200, 300));
+        let (y_followed, vis) = harness.inspect(&viewer, "line 299");
+        assert!(vis);
+        assert!(y_followed > y_initial);
+
+        // ON → OFF の切り替え自体では位置が動かない
+        viewer.handle_message(LogViewerMessage::ToggleAutoScroll);
+        assert!(!viewer.auto_scroll);
+        let (y_paused, vis) = harness.inspect(&viewer, "line 299");
+        assert!(vis);
+        assert!((y_paused - y_followed).abs() < 1e-3);
+
+        // OFF のまま行追加（上限 350 以内で古い行の削除なし）→ スクロール位置が同じ
+        viewer.push_lines(make_lines(300, 340));
+        assert_eq!(viewer.lines.len(), 340);
+        let (y_after_append, line299_vis) = harness.inspect(&viewer, "line 299");
+        assert!(line299_vis);
+        assert!((y_after_append - y_paused).abs() < 1e-3);
+        let (_, line339_vis) = harness.inspect(&viewer, "line 339");
+        assert!(!line339_vis);
+
+        // OFF → ON で末尾へ移動する
+        viewer.handle_message(LogViewerMessage::ToggleAutoScroll);
+        assert!(viewer.auto_scroll);
+        let (y_resumed, line339_vis) = harness.inspect(&viewer, "line 339");
+        assert!(line339_vis);
+        assert!(y_resumed > y_after_append);
+
+        // ON のまま上限超過（古い行の削除）・フィルタ変更・サイズ変更でも末尾が見える
+        viewer.push_lines(make_lines(340, 420));
+        assert_eq!(viewer.lines.len(), 350);
+        let (_, vis_overflow) = harness.inspect(&viewer, "line 419");
+        assert!(vis_overflow);
+
+        viewer.handle_message(LogViewerMessage::FilterChanged("line 3".to_string()));
+        let (_, vis_filtered) = harness.inspect(&viewer, "line 399");
+        assert!(vis_filtered);
+
+        viewer.handle_message(LogViewerMessage::FilterChanged(String::new()));
+        harness.size = iced::Size::new(800.0, 240.0);
+        let (_, vis_resized) = harness.inspect(&viewer, "line 419");
+        assert!(vis_resized);
     }
 }

@@ -10,6 +10,7 @@ mod file_open_dispatch;
 mod fonts;
 mod interaction_render;
 mod lod;
+mod log_follow;
 mod log_viewer;
 mod math;
 mod menu;
