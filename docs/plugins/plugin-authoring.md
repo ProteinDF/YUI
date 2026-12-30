@@ -152,7 +152,7 @@ A program with its own `command` works the same way; it speaks the protocol desc
 
 ## Failures and plugin.log
 
-Every load and every failure is written to `plugin.log` in the plugins folder. The reasons are also shown in the status bar and in the plugin list. A failure never stops YUI. For an `on_demand` plugin, only a wrong `plugin.yaml` or an unsupported `api_version` keeps it from being loaded; every other failure below fails only that call. For a `resident` plugin:
+Every load and every failure is written to `plugin.log` in the plugins folder. Click **Open plugin.log** in View → Plugins... to watch `plugin.log` in the Log Viewer (it is not opened automatically when a failure happens). The reasons are also shown in the status bar and in the plugin list. A failure never stops YUI. For an `on_demand` plugin, only a wrong `plugin.yaml` or an unsupported `api_version` keeps it from being loaded; every other failure below fails only that call. For a `resident` plugin:
 
 - A wrong `plugin.yaml`, or an unsupported `api_version`, means the plugin is not loaded.
 - An exception in `register` means the plugin is not loaded. Nothing it added is kept.

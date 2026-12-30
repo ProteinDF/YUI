@@ -3,6 +3,7 @@ pub mod collab;
 pub mod cube_iso;
 pub mod export;
 pub mod interaction;
+pub mod log_tail;
 pub mod packing;
 pub mod plot;
 pub mod pytools_atom_map;

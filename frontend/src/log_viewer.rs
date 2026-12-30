@@ -43,6 +43,15 @@ pub struct LogViewerState {
     pub path_input: String,
     pub active_log_path: Option<String>,
     pub status_text: String,
+    /// 最後に `open_local` で開いたローカルファイルのパス（Disconnect → Connect の再接続判定に使う）
+    #[cfg(not(target_arch = "wasm32"))]
+    local_log_path: Option<std::path::PathBuf>,
+    /// 直近の接続（切断後も含む）がローカルの経路か
+    #[cfg(not(target_arch = "wasm32"))]
+    local_source: bool,
+    /// ローカルの購読を作り直すための世代番号（開き直すたびに増える）
+    #[cfg(not(target_arch = "wasm32"))]
+    local_generation: u64,
 }
 
 impl Default for LogViewerState {
@@ -55,6 +64,12 @@ impl Default for LogViewerState {
             path_input: String::from("job.log"),
             active_log_path: None,
             status_text: String::from("Idle (enter log file path and click Connect)"),
+            #[cfg(not(target_arch = "wasm32"))]
+            local_log_path: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_source: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_generation: 0,
         }
     }
 }
@@ -62,6 +77,32 @@ impl Default for LogViewerState {
 impl LogViewerState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// ローカルのログファイルを開く（ネイティブ版のみ）。
+    /// 表示中の行を消して接続中の状態にし、同じファイルを開き直したときも末尾から読み直せるよう世代を進める。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_local(&mut self, path: std::path::PathBuf) {
+        let display = path.display().to_string();
+        self.clear();
+        self.status_text = format!("Connecting to '{}'...", display);
+        self.path_input = display.clone();
+        self.active_log_path = Some(display);
+        self.local_log_path = Some(path);
+        self.local_source = true;
+        self.local_generation = self.local_generation.wrapping_add(1);
+    }
+
+    /// いまローカルのファイルを購読中なら、そのパスと世代番号を返す。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn active_local_target(&self) -> Option<(std::path::PathBuf, u64)> {
+        if self.active_log_path.is_some() && self.local_source {
+            self.local_log_path
+                .as_ref()
+                .map(|p| (p.clone(), self.local_generation))
+        } else {
+            None
+        }
     }
 
     /// 行をリングバッファに追加し、上限を超えた古い行を破棄する
@@ -104,10 +145,25 @@ impl LogViewerState {
                 self.path_input = p;
             }
             LogViewerMessage::ConnectPressed => {
-                let trimmed = self.path_input.trim();
+                let trimmed = self.path_input.trim().to_string();
                 if !trimmed.is_empty() {
-                    self.active_log_path = Some(trimmed.to_string());
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(local_path) = self
+                        .local_log_path
+                        .as_ref()
+                        .filter(|p| p.display().to_string() == trimmed)
+                        .cloned()
+                    {
+                        self.open_local(local_path);
+                        return;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.local_source {
+                        self.clear();
+                        self.local_source = false;
+                    }
                     self.status_text = format!("Connecting to '{}'...", trimmed);
+                    self.active_log_path = Some(trimmed);
                 }
             }
             LogViewerMessage::DisconnectPressed => {
@@ -298,5 +354,64 @@ mod tests {
         ));
         assert_eq!(viewer.lines.len(), 1);
         assert_eq!(viewer.lines[0], "Test line 1");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_local_open_reopen_disconnect_reconnect_and_switch_to_backend() {
+        use std::path::PathBuf;
+
+        let mut viewer = LogViewerState::new();
+        viewer.push_lines(vec!["old backend line".to_string()]);
+        let plugin_log = PathBuf::from("/tmp/yui-test-config/plugins/plugin.log");
+        let plugin_log_str = plugin_log.display().to_string();
+
+        // 1. open_local で既存の行が消えてローカル接続になる
+        viewer.open_local(plugin_log.clone());
+        assert!(viewer.lines.is_empty());
+        assert_eq!(viewer.path_input, plugin_log_str);
+        assert_eq!(
+            viewer.active_log_path.as_deref(),
+            Some(plugin_log_str.as_str())
+        );
+        assert_eq!(viewer.active_local_target(), Some((plugin_log.clone(), 1)));
+
+        // 2. 同じファイルを開き直すと、行が消えて世代が増える
+        viewer.push_lines(vec!["plugin line 1".to_string()]);
+        viewer.open_local(plugin_log.clone());
+        assert!(viewer.lines.is_empty());
+        assert_eq!(viewer.active_local_target(), Some((plugin_log.clone(), 2)));
+
+        // 3. Disconnect → Connect でローカルのまま開き直される
+        viewer.push_lines(vec!["plugin line 2".to_string()]);
+        viewer.handle_message(LogViewerMessage::DisconnectPressed);
+        assert!(viewer.active_log_path.is_none());
+        assert!(viewer.active_local_target().is_none());
+        viewer.handle_message(LogViewerMessage::ConnectPressed);
+        assert!(viewer.lines.is_empty());
+        assert_eq!(
+            viewer.active_log_path.as_deref(),
+            Some(plugin_log_str.as_str())
+        );
+        assert_eq!(viewer.active_local_target(), Some((plugin_log, 3)));
+
+        // 4. パスを書き換えて Connect すると backend の経路になり、plugin.log の行が消える
+        viewer.push_lines(vec!["plugin line 3".to_string()]);
+        viewer.handle_message(LogViewerMessage::DisconnectPressed);
+        viewer.handle_message(LogViewerMessage::PathInputChanged("job.log".to_string()));
+        viewer.handle_message(LogViewerMessage::ConnectPressed);
+        assert!(viewer.lines.is_empty());
+        assert_eq!(viewer.active_log_path.as_deref(), Some("job.log"));
+        assert!(viewer.active_local_target().is_none());
+        assert!(!viewer.local_source);
+
+        // 5. backend どうしの切り替えでは既存の行は消えない（これまでどおり）
+        viewer.push_lines(vec!["backend job line".to_string()]);
+        viewer.handle_message(LogViewerMessage::DisconnectPressed);
+        viewer.handle_message(LogViewerMessage::PathInputChanged("other.log".to_string()));
+        viewer.handle_message(LogViewerMessage::ConnectPressed);
+        assert_eq!(viewer.lines, vec!["backend job line".to_string()]);
+        assert_eq!(viewer.active_log_path.as_deref(), Some("other.log"));
+        assert!(viewer.active_local_target().is_none());
     }
 }

@@ -142,6 +142,7 @@ pub fn view_plugins_modal<'a, Message: 'a + Clone>(
     rows: &[Row],
     dir: Option<&Path>,
     notice: Option<&str>,
+    on_open_log: Message,
     on_close: Message,
     on_toggle: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
@@ -163,11 +164,22 @@ pub fn view_plugins_modal<'a, Message: 'a + Clone>(
     }
 
     let notice_line = notice.map(|n| text(n.to_string()).size(12));
+    let open_log_btn = button(text("Open plugin.log").size(13))
+        .padding([4, 12])
+        .style(ui_style::secondary_button);
+    let open_log_btn = if dir.is_some() {
+        open_log_btn.on_press(on_open_log)
+    } else {
+        open_log_btn
+    };
     let close_btn = button(text("Close").size(13))
         .on_press(on_close)
         .padding([4, 16])
         .style(move |_theme, status| ui_style::accent_button_style(&palette, status));
     let footer_note = text("Changes take effect after restart.").size(11);
+    let actions = row![open_log_btn, space().width(Fill), close_btn]
+        .width(Fill)
+        .align_y(Alignment::Center);
 
     let mut content = column![
         title,
@@ -181,9 +193,7 @@ pub fn view_plugins_modal<'a, Message: 'a + Clone>(
     if let Some(line) = notice_line {
         content = content.push(line);
     }
-    content = content
-        .push(footer_note)
-        .push(container(close_btn).width(Fill).align_x(Alignment::End));
+    content = content.push(footer_note).push(actions);
 
     let modal_card = container(content)
         .width(560)
@@ -337,6 +347,7 @@ mod tests {
 
         #[derive(Debug, Clone, PartialEq)]
         enum Msg {
+            OpenLog,
             Close,
             Toggle(String),
         }
@@ -374,8 +385,19 @@ mod tests {
             ]
         }
 
+        fn modal_with_dir<'a>(rows: &'a [Row], dir: Option<&'a Path>) -> iced::Element<'a, Msg> {
+            view_plugins_modal(
+                rows,
+                dir,
+                Some(NOTICE),
+                Msg::OpenLog,
+                Msg::Close,
+                Msg::Toggle,
+            )
+        }
+
         fn modal(rows: &[Row]) -> iced::Element<'_, Msg> {
-            view_plugins_modal(rows, None, Some(NOTICE), Msg::Close, Msg::Toggle)
+            modal_with_dir(rows, None)
         }
 
         #[test]
@@ -394,10 +416,32 @@ mod tests {
                 "Disable",
                 NOTICE,
                 "Changes take effect after restart.",
+                "Open plugin.log",
                 "Close",
             ] {
                 assert!(ui.find(text).is_ok(), "missing on screen: {text}");
             }
+        }
+
+        #[test]
+        fn open_plugin_log_needs_a_configuration_folder() {
+            let rows = sample_rows();
+            let _gpu = crate::test_gpu::lock();
+
+            // 設定フォルダーが無い（None）ときは押せない
+            let mut without_dir = iced_test::simulator(modal_with_dir(&rows, None));
+            let _ = without_dir.click("Open plugin.log");
+            let messages: Vec<Msg> = without_dir.into_messages().collect();
+            assert!(messages.is_empty());
+
+            // 設定フォルダーがあるときは OpenLog を送る
+            let dir = Path::new("/tmp/yui-plugins");
+            let mut with_dir = iced_test::simulator(modal_with_dir(&rows, Some(dir)));
+            with_dir
+                .click("Open plugin.log")
+                .expect("the Open plugin.log button is on screen");
+            let messages: Vec<Msg> = with_dir.into_messages().collect();
+            assert_eq!(messages, vec![Msg::OpenLog]);
         }
 
         #[test]
