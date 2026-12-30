@@ -1005,6 +1005,19 @@ impl Yui {
             .sync_ratios(&|a, b| menu_bar::find_split_ratio(&ratios, a, b));
     }
 
+    /// 分割の比率（利用者が境界をドラッグした大きさ）を保ったまま、`pane_grid` を作り直す
+    pub(super) fn rebuild_pane_grid_keeping_ratios(&mut self) {
+        let ratios = self.current_split_ratios();
+        let config = menu_bar::build_pane_configuration(
+            self.show_left,
+            self.show_right,
+            self.show_bottom,
+            self.pane_views.editor(),
+        );
+        self.panes =
+            pane_grid::State::with_configuration(menu_bar::with_split_ratios(config, &ratios));
+    }
+
     /// エディタのグループの木を変えたあとに呼ぶ。空のグループを取り除き、木が変わっていれば、ペインを作り直す。
     /// 作り直しても、変わっていない分割（ドックの境界を含む）の大きさは保つ。
     ///
@@ -1015,15 +1028,43 @@ impl Yui {
         if *self.pane_views.editor() == before && !hid_docks {
             return;
         }
-        let ratios = self.current_split_ratios();
-        let config = menu_bar::build_pane_configuration(
-            self.show_left,
-            self.show_right,
-            self.show_bottom,
-            self.pane_views.editor(),
-        );
-        self.panes =
-            pane_grid::State::with_configuration(menu_bar::with_split_ratios(config, &ratios));
+        self.rebuild_pane_grid_keeping_ratios();
+    }
+
+    /// 指定したパスの `plugin.log` をローカルで Log Viewer に開き、そのタブを表示する（ネイティブ版のみ）。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn open_plugin_log_at(&mut self, path: PathBuf) {
+        self.show_plugins = false;
+        self.log_viewer.open_local(path);
+
+        let log_pane = self
+            .pane_views
+            .iter()
+            .find_map(|(&kind, state)| state.views.contains(&ViewId::LogViewer).then_some(kind));
+        let Some(kind) = log_pane else {
+            return;
+        };
+        if let Some(state) = self.pane_views.get_mut(&kind) {
+            state.select_view(ViewId::LogViewer);
+        }
+        let dock_revealed = match kind {
+            PaneKind::Left if !self.show_left => {
+                self.show_left = true;
+                true
+            }
+            PaneKind::Right if !self.show_right => {
+                self.show_right = true;
+                true
+            }
+            PaneKind::Bottom if !self.show_bottom => {
+                self.show_bottom = true;
+                true
+            }
+            _ => false,
+        };
+        if dock_revealed {
+            self.rebuild_pane_grid_keeping_ratios();
+        }
     }
 
     /// タブのなくなった、表示中のドックを隠す（View メニューの印も外れる）。隠したら `true`。
@@ -1134,7 +1175,17 @@ impl Yui {
         if let Some(ref url) = self.collab_url {
             subs.push(collab_subscription(url.clone()));
         }
-        if let Some(ref log_path) = self.log_viewer.active_log_path {
+        #[cfg(not(target_arch = "wasm32"))]
+        let local_log = self.log_viewer.active_local_target();
+        #[cfg(not(target_arch = "wasm32"))]
+        let use_backend_log = local_log.is_none();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((path, generation)) = local_log {
+            subs.push(local_log_subscription(path, generation).map(Message::LogViewerMsg));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let use_backend_log = true;
+        if use_backend_log && let Some(ref log_path) = self.log_viewer.active_log_path {
             let base_url = self.collab_url.as_deref().unwrap_or("ws://127.0.0.1:8080");
             let logs_url = state_sync::derive_ws_logs_url(base_url, log_path);
             subs.push(log_stream_subscription(logs_url).map(Message::LogViewerMsg));
@@ -2108,6 +2159,7 @@ impl Yui {
                 &self.plugin_rows,
                 crate::plugins::plugins_dir().as_deref(),
                 self.plugin_notice.as_deref(),
+                Message::PluginLogOpen,
                 Message::PluginsDialogClose,
                 Message::PluginToggled,
             ));

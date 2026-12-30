@@ -324,6 +324,9 @@ Use this checklist to interactively verify the features added up to version `202
 
 - [ ] Copy `examples/plugins/selection-info/` to the plugins folder, enable it and restart the native app. Choose View → Selection info without a structure, then load a structure and choose it with no selection and with atoms selected.
   - **Expected result:** `plugin.log` reports no structure, then the total atom count, selection count and selected element counts respectively. This has not yet been checked in a real window.
+- [ ] **Opening `plugin.log` in the Log Viewer:**
+  - **Action:** Hide the Bottom pane (View → Bottom Panels) or switch it to the Terminal tab, then open View → Plugins... and click "Open plugin.log". Run a plugin command that logs a line (for example `hello-yui` or `selection-info`), then click "Disconnect" and "Connect" in the Log Viewer. Also try the same while connected to `backend` (`--collab`).
+  - **Expected result:** The Plugins dialog closes, the Bottom pane is shown with the "Log Viewer" tab selected, and the last lines of `<config>/yui/plugins/plugin.log` appear (or a waiting status if the file does not exist yet). New plugin log lines appear within about 0.3 s without `backend`, and also while connected to `backend`. Disconnect stops updates and Connect resumes tailing `plugin.log`; editing Path to `job.log` and clicking Connect clears the `plugin.log` lines and switches to `backend`. This has not yet been checked in a real window.
 
 ## Not testable yet (known limitations)
 

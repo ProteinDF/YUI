@@ -324,6 +324,9 @@ GUIの「Python Console」タブはまだ実装されていません。現時点
 
 - [ ] `examples/plugins/selection-info/` をプラグインフォルダーにコピーし、有効にしてネイティブ版を再起動する。構造がない状態で View → Selection info を選び、次に構造を開き、選択なしと原子を選んだ状態で実行する。
   - **期待される結果:** `plugin.log` に構造なし、続いて原子総数、選択数と選択した元素ごとの数が出る。実際のウィンドウではまだ確認していない。
+- [ ] **Log Viewer で `plugin.log` を開く:**
+  - **操作:** Bottom ペインを隠す（View → Bottom Panels）か Terminal タブに切り替えてから、View → Plugins... を開いて「Open plugin.log」を押す。ログを書くプラグインのコマンド（`hello-yui` や `selection-info` など）を実行し、続けて Log Viewer の「Disconnect」と「Connect」を押す。`backend` に接続した状態（`--collab`）でも同じ操作を試す。
+  - **期待される結果:** Plugins ダイアログが閉じ、Bottom ペインが表示されて「Log Viewer」タブが選ばれ、`<config>/yui/plugins/plugin.log` の末尾が表示される（ファイルがまだ無ければ待機状態になる）。新しいプラグインのログが `backend` なしでも、`backend` 接続中でも、約 0.3 秒以内に追記表示される。Disconnect で更新が止まり、そのまま Connect を押すと `plugin.log` の監視に戻る。Path を `job.log` に書き換えて Connect を押すと、`plugin.log` の行が消えて `backend` への接続に切り替わる。実際のウィンドウではまだ確認していない。
 
 ## まだ試せないもの (既知の制約)
 

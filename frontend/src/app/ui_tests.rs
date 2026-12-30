@@ -993,3 +993,75 @@ fn test_stereo_view_menu_hides_chrome_and_shows_notice_on_both_halves() {
         .clone();
     assert_eq!(count(&app, &notice), 2);
 }
+
+#[test]
+fn test_opening_plugin_log_closes_modal_reveals_dock_keeps_ratios_and_selects_log_viewer() {
+    use iced::widget::pane_grid::Node;
+
+    // 左ドックと右側（中央 + 右ドック）の分割を探す
+    fn left_split(app: &Yui) -> Option<(iced::widget::pane_grid::Split, f32)> {
+        fn walk(app: &Yui, node: &Node) -> Option<(iced::widget::pane_grid::Split, f32)> {
+            let Node::Split {
+                id, ratio, a, b, ..
+            } = node
+            else {
+                return None;
+            };
+            if let Node::Pane(p) = &**a
+                && app.panes.get(*p).copied() == Some(PaneKind::Left)
+            {
+                return Some((*id, *ratio));
+            }
+            walk(app, a).or_else(|| walk(app, b))
+        }
+        walk(app, app.panes.layout())
+    }
+
+    let mut app = Yui::default();
+    // Bottom ペインで別のタブ（Terminal）を選んだあと、Bottom ペインを隠す
+    let _ = app.update(Message::PaneTabSelected {
+        pane: PaneKind::Bottom,
+        view: ViewId::Terminal,
+    });
+    let _ = app.update(Message::TabDragEnded);
+    assert_eq!(
+        app.pane_views[&PaneKind::Bottom].active_view(),
+        Some(ViewId::Terminal)
+    );
+    let _ = app.update(Message::MenuAction(MenuAction::ViewTogglePane(
+        PaneKind::Bottom,
+    )));
+    assert!(!app.show_bottom);
+    assert!(!app.panes.iter().any(|(_, k)| *k == PaneKind::Bottom));
+
+    // 利用者が左ペインの境界をドラッグして比率を変え、プラグインの一覧を開いている状態にする
+    let (split, _) = left_split(&app).expect("left split");
+    app.panes.resize(split, 0.32);
+    let _ = app.update(Message::PluginsDialogOpen);
+    assert!(app.show_plugins);
+
+    // 一時のパスで plugin.log を開く
+    let file_name = format!("yui-plugin-log-{}.log", std::process::id());
+    let temp_log = std::env::temp_dir().join(file_name);
+    let expected = temp_log.display().to_string();
+    app.open_plugin_log_at(temp_log.clone());
+
+    assert!(!app.show_plugins, "the plugins modal closes");
+    assert!(app.show_bottom, "the hidden bottom dock is revealed");
+    assert!(app.panes.iter().any(|(_, k)| *k == PaneKind::Bottom));
+    let (_, kept_ratio) = left_split(&app).expect("left split after reveal");
+    assert!(
+        (kept_ratio - 0.32).abs() < 1e-6,
+        "dragged split ratio is kept: {kept_ratio}"
+    );
+    assert_eq!(
+        app.pane_views[&PaneKind::Bottom].active_view(),
+        Some(ViewId::LogViewer)
+    );
+    assert_eq!(
+        app.log_viewer.active_log_path.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(app.log_viewer.active_local_target(), Some((temp_log, 1)));
+    assert!(visible(&app, "Disconnect"));
+}

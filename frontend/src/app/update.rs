@@ -161,6 +161,16 @@ impl Yui {
                     self.show_plugins = false;
                 }
             }
+            Message::PluginLogOpen => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Some(dir) = crate::plugins::plugins_dir() {
+                        self.open_plugin_log_at(dir.join(crate::plugins::LOG_FILE));
+                    } else {
+                        self.show_plugins = false;
+                    }
+                }
+            }
             Message::PluginToggled(name) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
