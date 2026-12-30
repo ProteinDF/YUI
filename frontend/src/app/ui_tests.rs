@@ -1330,3 +1330,598 @@ fn test_opening_plugin_log_closes_modal_reveals_dock_keeps_ratios_and_selects_lo
     assert_eq!(app.log_viewer.active_local_target(), Some((temp_log, 1)));
     assert!(visible(&app, "Disconnect"));
 }
+
+#[test]
+fn test_panes_tabs_editor_buttons_and_hints_switch_to_japanese() {
+    use crate::i18n::{Lang, LanguageSetting};
+    use crate::pane_view::{DropZone, PlotKind, ViewId};
+
+    let mut app = Yui::default();
+    let set_ja = MenuAction::ViewSetLanguage(LanguageSetting::Ja);
+    let _ = app.update(Message::MenuAction(set_ja));
+    assert_eq!(app.lang, Lang::Ja);
+
+    // 初期画面（構造なし）の見出し・タブ・3D ビューの案内文
+    for expected in [
+        "エクスプローラー / Playbook",
+        "名前付き選択",
+        "プロジェクト",
+        "3D ビュー",
+        "インスペクター",
+        "下のパネル",
+        "ログビューアー",
+        "Python コンソール",
+        "ターミナル",
+        "AI チャット",
+        "構造が読み込まれていません。\n「プロジェクト」タブか「ファイル > 開く」から開いてください。",
+    ] {
+        assert!(visible(&app, expected), "missing '{expected}'");
+    }
+    let en_hint = "No structure loaded. Open a file from the Project tab or File > Open.";
+    assert!(!visible(&app, en_hint));
+
+    // 日本語のタブ名でクリックして切り替えられ、プレースホルダーも日本語になる
+    assert!(click(&mut app, "名前付き選択"));
+    assert_eq!(
+        app.pane_views[&PaneKind::Left].active_view(),
+        Some(ViewId::NamedSelections)
+    );
+    assert!(click(&mut app, "プロジェクト"));
+    assert_eq!(
+        app.pane_views[&PaneKind::Left].active_view(),
+        Some(ViewId::ProjectTree)
+    );
+    assert!(click_last(&mut app, "エクスプローラー / Playbook"));
+    assert_eq!(
+        app.pane_views[&PaneKind::Left].active_view(),
+        Some(ViewId::StructureTree)
+    );
+
+    assert!(click(&mut app, "Python コンソール"));
+    let py_hint = "Python コンソール (フェーズ 3 ネイティブ / WASM 対応コンソール - 準備中)";
+    assert!(visible(&app, py_hint));
+    assert!(click(&mut app, "AI チャット"));
+    let ai_hint = "AI チャット (フェーズ 6b アシスタント - 準備中)";
+    assert!(visible(&app, ai_hint));
+    assert!(click(&mut app, "ターミナル"));
+    assert!(click(&mut app, "ログビューアー"));
+
+    // グラフのタブ名も日本語になる（保存用のキーは変わらない）
+    for kind in [PlotKind::AtomPositions, PlotKind::Ramachandran] {
+        let _ = app.update(Message::MenuAction(MenuAction::ViewOpenPlot(kind)));
+    }
+    assert!(visible(&app, "グラフ: 原子の座標"));
+    assert!(visible(&app, "Ramachandran プロット"));
+
+    // テキストエディタ: ファイル名はそのまま、ボタンは日本語
+    let _ = app.update(Message::MenuAction(MenuAction::FileNewTextFile));
+    assert!(visible(&app, "Untitled-1"));
+    assert!(visible(&app, "保存"));
+    assert!(visible(&app, "名前を付けて保存"));
+    assert!(click(&mut app, "3D ビュー"));
+    assert_eq!(
+        app.pane_views[&PaneKind::CENTER].active_view(),
+        Some(ViewId::Viewport)
+    );
+
+    // ドラッグ中のタブの四角形も日本語名になる
+    let _ = app.update(Message::CursorMoved([300.0, 64.0]));
+    let _ = app.update(Message::PaneTabSelected {
+        pane: PaneKind::Bottom,
+        view: ViewId::Terminal,
+    });
+    let _ = app.update(Message::CursorMoved([520.0, 300.0]));
+    assert_eq!(app.tab_drag_ghost_label().as_deref(), Some("ターミナル"));
+    let _ = app.update(Message::TabDragEnded);
+
+    // 空のドックの案内文
+    let _ = app.update(Message::PaneTabSelected {
+        pane: PaneKind::Right,
+        view: ViewId::RepresentationInspector,
+    });
+    let _ = app.update(Message::TabDropTargetEntered(
+        PaneKind::CENTER,
+        DropZone::Center,
+    ));
+    let _ = app.update(Message::TabDragEnded);
+    assert!(visible(&app, "ここにタブをドラッグ"));
+
+    // 分割と、ドラッグ途中で一時的に空になったエディタグループの見出し・案内文
+    let mut split_app = Yui {
+        lang: Lang::Ja,
+        ..Yui::default()
+    };
+    let _ = split_app.update(Message::MenuAction(MenuAction::ViewToggleEditorSplit));
+    assert!(visible(&split_app, "3D ビュー 2"));
+    let _ = split_app.update(Message::PaneTabSelected {
+        pane: PaneKind::CENTER_RIGHT,
+        view: ViewId::Viewport2,
+    });
+    let _ = split_app.update(Message::PaneTabHovered {
+        pane: PaneKind::CENTER,
+        view: ViewId::Viewport,
+    });
+    assert!(visible(&split_app, "エディター"));
+    let no_file = "ファイルが開かれていません。「ファイル > テキストファイルを開く...」または「プロジェクト」タブからファイルを開いてください。";
+    assert!(visible(&split_app, no_file));
+    let _ = split_app.update(Message::TabDragEnded);
+}
+
+/// 画面の `labels`（文字と大きさ）が、どれも画面にあり、折り返していないことを確かめる
+fn assert_fit_in_one_line(app: &Yui, labels: &[(&str, f32)]) {
+    let _gpu = crate::test_gpu::lock();
+    let mut ui = iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+    let found = texts(&mut ui);
+    for &(label, size) in labels {
+        let heights: Vec<f32> = found
+            .iter()
+            .filter(|t| t.0 == label)
+            .map(|t| t.1.height)
+            .collect();
+        assert!(!heights.is_empty(), "'{label}' is on the screen");
+        assert!(
+            heights.iter().all(|h| *h < size * 1.3 + 0.5),
+            "'{label}' wraps: {heights:?}"
+        );
+    }
+}
+
+#[test]
+fn test_inspector_switches_between_english_and_japanese() {
+    use crate::i18n::Lang;
+    use yui_core::representation::{ColorScheme, Representation, RepresentationKind};
+
+    let mut app = app_with_structure();
+    app.state.representations = vec![Representation::new(
+        "rep_x",
+        yui_core::selector::Selector::All,
+        RepresentationKind::Interaction,
+        ColorScheme::SecondaryStructure,
+    )];
+    let en = [
+        "Representations",
+        "(1 items)",
+        "+ Add",
+        "Selection:",
+        "Kind:",
+        "Interaction",
+        "Interactions",
+        "Types:",
+        "All (4 kinds)",
+        "H-bond",
+        "Salt bridge",
+        "CH-π",
+        "Disulfide",
+        "Color:",
+        "SecondaryStructure",
+        "Element",
+        "Chain",
+        "Residue",
+        "SS",
+        "Uniform",
+        "Opacity:",
+        "Cartoon",
+        "Spacefill",
+    ];
+    let ja = [
+        "表示形式",
+        "(1 件)",
+        "+ 追加",
+        "選択:",
+        "形式:",
+        "相互作用",
+        "種類:",
+        "すべて (4 種類)",
+        "水素結合",
+        "塩橋",
+        "CH-π",
+        "ジスルフィド結合",
+        "色分け:",
+        "二次構造",
+        "元素",
+        "鎖",
+        "残基",
+        "SS",
+        "単色",
+        "不透明度:",
+        "Cartoon",
+        "Spacefill",
+    ];
+    for (lang, expected) in [(Lang::En, &en[..]), (Lang::Ja, &ja[..])] {
+        app.lang = lang;
+        for text in expected {
+            assert!(visible(&app, text), "missing '{text}' ({lang:?})");
+        }
+    }
+    assert_fit_in_one_line(
+        &app,
+        &[
+            ("表示形式", 13.0),
+            ("+ 追加", 11.0),
+            ("形式:", 10.0),
+            ("色分け:", 10.0),
+            ("不透明度:", 10.0),
+            ("相互作用", 10.0),
+            ("ジスルフィド結合", 10.0),
+            ("単色", 10.0),
+        ],
+    );
+
+    // 日本語のボタンを押しても、保存される値は変わらない
+    assert!(click(&mut app, "単色"));
+    assert!(matches!(
+        app.state.representations[0].color,
+        ColorScheme::Uniform(_)
+    ));
+    assert_eq!(app.state.representations[0].id, "rep_x");
+
+    // 1 つもないときの案内文
+    app.state.representations.clear();
+    for text in [
+        "表示形式がありません",
+        "上の「+ 追加」を押すほか、",
+        "右クリックでも作れます",
+    ] {
+        assert!(visible(&app, text), "missing '{text}'");
+    }
+    app.lang = Lang::En;
+    assert!(visible(&app, "No representations"));
+    assert!(visible(&app, "Click '+ Add' above to create one,"));
+}
+
+#[test]
+fn test_structure_tree_switches_between_english_and_japanese() {
+    use crate::i18n::Lang;
+    use yui_core::atom_group::{iter_chains, iter_models};
+
+    let mut app = app_with_models();
+    let (model, chain, chains) = {
+        let group = app.state.atom_group.as_ref().expect("a structure");
+        let (model_key, model) = iter_models(group).next().expect("a model");
+        let (chain_key, _) = iter_chains(model).next().expect("a chain");
+        (
+            model_key.to_string(),
+            chain_key.to_string(),
+            iter_chains(model).count(),
+        )
+    };
+    app.structure_tree.expand(&format!("m:{model}"));
+
+    assert!(visible(&app, "20 models"));
+    assert!(visible(&app, "Model:"));
+    assert!(visible(&app, "All"));
+    assert!(visible(&app, &format!("Model {model}")));
+    assert!(visible(&app, &format!("({chains} chains)")));
+    assert!(visible(&app, &format!("Chain {chain}")));
+
+    app.lang = Lang::Ja;
+    assert!(visible(&app, "20 モデル"));
+    assert!(visible(&app, &format!("モデル {model}")));
+    assert!(visible(&app, &format!("({chains} 鎖)")));
+    assert!(visible(&app, &format!("鎖 {chain}")));
+    assert_fit_in_one_line(
+        &app,
+        &[("モデル:", 11.0), ("すべて", 10.0), ("20 モデル", 10.0)],
+    );
+
+    // 日本語の行を選んでも、アクションに載る名前は英語のまま
+    assert!(click(&mut app, &format!("モデル {model}")));
+    let status = app.status_message.as_ref().expect("a status message");
+    let wanted = format!("Selected Model {model} from Structure Tree");
+    assert!(status.text.contains(&wanted), "{}", status.text);
+    assert!(click(&mut app, "すべて"));
+    assert_eq!(app.state.active_model, None);
+    assert!(visible(&app, "すべて (20)"));
+
+    // 構造がないとき
+    let mut empty = Yui::default();
+    assert!(visible(&empty, "Structure Tree"));
+    assert!(visible(&empty, "No structure loaded"));
+    empty.lang = Lang::Ja;
+    assert!(visible(&empty, "構造ツリー"));
+    assert!(visible(&empty, "構造が読み込まれていません"));
+    assert!(visible(&empty, "ペプチドや構造を読み込むと表示されます"));
+}
+
+#[test]
+fn test_named_selections_and_project_tab_switch_languages() {
+    use crate::i18n::Lang;
+    use crate::project_tree_pane::{FsEntryItem, ProjectTreePaneMessage as T, TreeMode};
+
+    let mut app = Yui::default();
+    let show = |app: &mut Yui, view: ViewId| {
+        let _ = app.update(Message::PaneTabSelected {
+            pane: PaneKind::Left,
+            view,
+        });
+        let _ = app.update(Message::TabDragEnded);
+    };
+    let both = |app: &mut Yui, en: &[&str], ja: &[&str]| {
+        for (lang, expected) in [(Lang::En, en), (Lang::Ja, ja)] {
+            app.lang = lang;
+            for text in expected {
+                assert!(visible(app, text), "missing '{text}' ({lang:?})");
+            }
+        }
+    };
+
+    show(&mut app, ViewId::NamedSelections);
+    both(
+        &mut app,
+        &["No named selections yet."],
+        &["名前付き選択はありません。"],
+    );
+    app.state
+        .named_selections
+        .insert("site_a".to_string(), yui_core::selector::Selector::All);
+    both(&mut app, &["Apply", "All atoms"], &["適用", "すべての原子"]);
+
+    show(&mut app, ViewId::ProjectTree);
+    both(
+        &mut app,
+        &[
+            "[Connecting...]",
+            "Refresh",
+            "Open Folder",
+            "Connecting to the backend...",
+        ],
+        &[
+            "[接続中...]",
+            "更新",
+            "フォルダーを開く",
+            "バックエンドに接続中...",
+        ],
+    );
+
+    app.project_tree.mode = TreeMode::LocalNative;
+    both(
+        &mut app,
+        &[
+            "[Local (No folder)]",
+            "No folder is open.",
+            "Open Folder...",
+        ],
+        &[
+            "[ローカル (フォルダーなし)]",
+            "フォルダーが開かれていません。",
+            "フォルダーを開く...",
+        ],
+    );
+    assert_fit_in_one_line(&app, &[("更新", 11.0), ("フォルダーを開く", 11.0)]);
+
+    app.project_tree.mode = TreeMode::Backend;
+    both(
+        &mut app,
+        &["[Backend FS]", "(Empty directory)"],
+        &["[バックエンドのファイル]", "(空のディレクトリ)"],
+    );
+
+    let _ = app.update(Message::ProjectTreePaneMsg(T::InitLoaded(Ok(vec![
+        FsEntryItem {
+            name: "sub".to_string(),
+            is_dir: true,
+        },
+    ]))));
+    let _ = app.update(Message::ProjectTreePaneMsg(T::ToggleExpanded(
+        "sub".to_string(),
+    )));
+    both(&mut app, &["Loading..."], &["読み込み中..."]);
+}
+
+#[test]
+fn test_log_viewer_switches_languages_including_the_shown_status() {
+    use crate::i18n::LanguageSetting;
+    use crate::log_viewer::{LogStreamMessage, LogViewerMessage as L};
+
+    let mut app = Yui::default();
+    let _ = app.update(Message::PaneTabSelected {
+        pane: PaneKind::Bottom,
+        view: ViewId::LogViewer,
+    });
+    let _ = app.update(Message::TabDragEnded);
+    let set = |app: &mut Yui, setting| {
+        let _ = app.update(Message::MenuAction(MenuAction::ViewSetLanguage(setting)));
+    };
+
+    let en = [
+        "Path:",
+        "Filter:",
+        "Connect",
+        "Auto Scroll: ON",
+        "Clear",
+        "Idle (enter log file path and click Connect)",
+    ];
+    let ja = [
+        "パス:",
+        "絞り込み:",
+        "接続",
+        "自動スクロール: ON",
+        "消去",
+        "待機中 (パスを入力して「接続」)",
+    ];
+    for text in en {
+        assert!(visible(&app, text), "missing '{text}'");
+    }
+    set(&mut app, LanguageSetting::Ja);
+    for text in ja {
+        assert!(visible(&app, text), "missing '{text}'");
+    }
+    assert_fit_in_one_line(&app, &ja.map(|t| (t, 12.0)));
+
+    // すでに出ている状態の表示も、言語を切り替えると変わる
+    let _ = app.update(Message::LogViewerMsg(L::ConnectPressed));
+    let _ = app.update(Message::LogViewerMsg(L::StreamMessageReceived(
+        LogStreamMessage::Waiting {
+            path: "job.log".to_string(),
+        },
+    )));
+    let waiting_ja = "'job.log' の作成を待っています...";
+    assert!(visible(&app, waiting_ja));
+    assert_fit_in_one_line(&app, &[("切断", 12.0), (waiting_ja, 12.0)]);
+    set(&mut app, LanguageSetting::En);
+    assert!(visible(&app, "Waiting for 'job.log' to be created..."));
+    assert!(!visible(&app, waiting_ja));
+
+    set(&mut app, LanguageSetting::Ja);
+    assert!(click(&mut app, "自動スクロール: ON"));
+    assert!(visible(&app, "自動スクロール: OFF"));
+}
+
+#[test]
+fn test_terminal_switches_languages_including_the_shown_status() {
+    use crate::i18n::Lang;
+    use crate::terminal_pane::TerminalPaneMessage as T;
+
+    let mut app = Yui::default();
+    let _ = app.update(Message::PaneTabSelected {
+        pane: PaneKind::Bottom,
+        view: ViewId::Terminal,
+    });
+    let _ = app.update(Message::TabDragEnded);
+
+    let en = [
+        "Connect (Host)",
+        "Hide input line",
+        "Disconnected (click Connect to start Host shell)",
+        "Send ⏎",
+        "Copy",
+        "Paste",
+    ];
+    let ja = [
+        "接続 (ホスト)",
+        "入力欄を隠す",
+        "未接続 (「接続 (ホスト)」でホストのシェルを起動)",
+        "送信 ⏎",
+        "コピー",
+        "貼り付け",
+    ];
+    for (lang, expected) in [(Lang::En, en), (Lang::Ja, ja)] {
+        app.lang = lang;
+        for text in expected {
+            assert!(visible(&app, text), "missing '{text}' ({lang:?})");
+        }
+    }
+    assert!(visible(&app, "接続 (ローカルのシェル)"));
+    assert_fit_in_one_line(&app, &ja.map(|t| (t, 12.0)));
+    assert_fit_in_one_line(&app, &[("接続 (ローカルのシェル)", 12.0)]);
+
+    // すでに出ている状態の表示と、履歴の案内
+    let _ = app.update(Message::TerminalPaneMsg(T::Connected));
+    for i in 0..60 {
+        app.terminal_pane
+            .process_output(format!("line{i}\r\n").as_bytes());
+    }
+    app.terminal_pane.scroll_back(3);
+    let connected_ja = "接続済み (ホストの PTY が動作中)";
+    let history_ja = "履歴: 3 行前を表示中 (入力か Shift+PageDown で戻る)";
+    assert!(visible(&app, connected_ja));
+    assert!(visible(&app, history_ja));
+    assert_fit_in_one_line(&app, &[(connected_ja, 12.0), (history_ja, 12.0)]);
+    app.lang = Lang::En;
+    assert!(visible(&app, "Connected (Host PTY Active)"));
+    assert!(visible(
+        &app,
+        "History: 3 lines up (type, or Shift+PageDown, to return)"
+    ));
+}
+
+/// 再生バーのフレーム名 `label` が、1 行であることを確かめる。
+/// 同じ文字はほかの場所にもあるので、再生バーにしかない `fps` の文字と同じ行にあるものを、
+/// 再生バーのものとする（バーの中身は上下の中央で揃うので、折り返しても中心はずれない）
+fn assert_playback_frame_fits(app: &Yui, label: &str, fps: &str) {
+    let _gpu = crate::test_gpu::lock();
+    let mut ui = iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+    let found = texts(&mut ui);
+    let row_y = found
+        .iter()
+        .find(|t| t.0 == fps)
+        .map(|t| t.1.center_y())
+        .expect("the fps text is on the screen");
+    let heights: Vec<f32> = found
+        .iter()
+        .filter(|t| t.0 == label && (t.1.center_y() - row_y).abs() < 1.0)
+        .map(|t| t.1.height)
+        .collect();
+    assert_eq!(heights.len(), 1, "'{label}' is on the playback bar");
+    assert!(
+        heights[0] < 11.0 * 1.3 + 0.5,
+        "'{label}' wraps on the playback bar: {heights:?}"
+    );
+}
+
+#[test]
+fn test_playback_bar_switches_languages_and_fits() {
+    use crate::i18n::Lang;
+
+    let mut app = app_with_models();
+    for text in ["Play", "Loop: Repeat", "model_1 (1/20)"] {
+        assert!(visible(&app, text), "missing '{text}'");
+    }
+    app.lang = Lang::Ja;
+    let fps = format!("{} fps", app.playback.fps);
+    assert_fit_in_one_line(
+        &app,
+        &[
+            ("再生", 11.0),
+            ("ループ: 繰り返し", 11.0),
+            // 同じ文字が、構造ツリー（大きさ 11）とステータスバー（大きさ 12）にもあるので、
+            // ここでは、大きい方の 1 行の高さまでを許す（2 行なら、どれでも超える）
+            ("model_1 (1/20)", 12.0),
+            (&fps, 11.0),
+        ],
+    );
+    // 再生バーの側が 1 行（大きさ 11）であることは、別に確かめる
+    assert_playback_frame_fits(&app, "model_1 (1/20)", &fps);
+    assert!(click(&mut app, "ループ: 繰り返し"));
+    assert!(visible(&app, "ループ: 往復"));
+    assert!(click(&mut app, "再生"));
+    assert!(app.playback.playing);
+    assert_fit_in_one_line(&app, &[("一時停止", 11.0), ("ループ: 往復", 11.0)]);
+}
+
+#[test]
+fn test_pane_titles_tabs_and_editor_buttons_fit_in_one_line_in_both_languages() {
+    use crate::i18n::{Lang, Msg, tr};
+
+    for lang in [Lang::En, Lang::Ja] {
+        let mut app = app_with_structure();
+        app.lang = lang;
+        let _ = app.update(Message::MenuAction(MenuAction::FileNewTextFile));
+        let _ = app.update(Message::MenuAction(MenuAction::ViewToggleEditorSplit));
+
+        let _gpu = crate::test_gpu::lock();
+        let mut ui =
+            iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+        let found = texts(&mut ui);
+
+        let tab_size = crate::ui_style::ui_settings().tab_font_size;
+        let labels = [
+            (tr(lang, Msg::ExplorerPlaybook), 12.0_f32.max(tab_size)),
+            (tr(lang, Msg::NamedSelections), tab_size),
+            (tr(lang, Msg::Project), tab_size),
+            (tr(lang, Msg::Viewport3d), 12.0_f32.max(tab_size)),
+            (tr(lang, Msg::Viewport3d2), 12.0_f32.max(tab_size)),
+            (tr(lang, Msg::Inspector), 12.0_f32.max(tab_size)),
+            (tr(lang, Msg::BottomPanels), 12.0),
+            (tr(lang, Msg::LogViewer), tab_size),
+            (tr(lang, Msg::PythonConsole), tab_size),
+            (tr(lang, Msg::Terminal), tab_size),
+            (tr(lang, Msg::AiChat), tab_size),
+            (tr(lang, Msg::Save), 12.0),
+            (tr(lang, Msg::SaveAs), 12.0),
+        ];
+
+        for (label, size) in labels {
+            let heights: Vec<f32> = found
+                .iter()
+                .filter(|t| t.0 == label)
+                .map(|t| t.1.height)
+                .collect();
+            assert!(!heights.is_empty(), "'{label}' is on the screen ({lang:?})");
+            assert!(
+                heights.iter().all(|h| *h < size * 1.3 + 0.5),
+                "'{label}' wraps ({lang:?}): {heights:?}"
+            );
+        }
+    }
+}

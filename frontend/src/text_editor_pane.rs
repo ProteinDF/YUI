@@ -12,6 +12,7 @@ use iced::{Element, Fill, Size, Task};
 use serde::{Deserialize, Serialize};
 
 use crate::fonts;
+use crate::i18n::{Lang, Msg, tr};
 
 /// エディタにスクロールバーを出すか（設定の `editor.scrollbar`。起動時に 1 回だけ決める）
 static SCROLLBAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -427,16 +428,24 @@ pub fn is_save_shortcut(key: &iced::keyboard::Key, modifiers: iced::keyboard::Mo
 }
 
 /// ドキュメント 1 つ分のエディタ（ツールバーと本体）
-pub fn view_document(doc: &Document) -> Element<'_, EditorMessage> {
+pub fn view_document(doc: &Document, lang: Lang) -> Element<'_, EditorMessage> {
     let id = doc.id;
-    let save_btn = button(text("Save").size(12))
-        .padding([3, 8])
-        .style(crate::ui_style::accent_button)
-        .on_press(EditorMessage::Save(id));
-    let save_as_btn = button(text("Save As").size(12))
-        .padding([3, 8])
-        .style(crate::ui_style::secondary_button)
-        .on_press(EditorMessage::SaveAs(id));
+    let save_btn = button(
+        text(tr(lang, Msg::Save))
+            .size(12)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([3, 8])
+    .style(crate::ui_style::accent_button)
+    .on_press(EditorMessage::Save(id));
+    let save_as_btn = button(
+        text(tr(lang, Msg::SaveAs))
+            .size(12)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([3, 8])
+    .style(crate::ui_style::secondary_button)
+    .on_press(EditorMessage::SaveAs(id));
     let file_label = text(doc.tab_label()).size(12);
 
     let toolbar = row![save_btn, save_as_btn, file_label]

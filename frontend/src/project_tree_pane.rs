@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Element, Fill, Length, Task};
 
+use crate::i18n::{Lang, Msg, tr};
 use crate::state_sync::derive_http_fs_list_url;
 
 /// バックエンド `/api/fs/list` から返却されるエントリ構造 (Phase 6f-iii)
@@ -366,34 +367,38 @@ impl ProjectTreePaneState {
         }
     }
 
-    pub fn view(&self) -> Element<'_, ProjectTreePaneMessage> {
+    pub fn view(&self, lang: Lang) -> Element<'_, ProjectTreePaneMessage> {
         let mode_label = match self.mode {
-            TreeMode::Uninitialized => "Connecting...",
-            TreeMode::Backend => "Backend FS",
+            TreeMode::Uninitialized => tr(lang, Msg::Connecting),
+            TreeMode::Backend => tr(lang, Msg::BackendFs),
             TreeMode::LocalNative => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if let Some(ref root) = self.local_root {
                         root.file_name()
-                            .map(|s| s.to_str().unwrap_or("Local"))
-                            .unwrap_or("Local")
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_else(|| tr(lang, Msg::LocalFolder))
                     } else {
-                        "Local (No folder)"
+                        tr(lang, Msg::LocalNoFolder)
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
-                "Local"
+                tr(lang, Msg::LocalFolder)
             }
-            TreeMode::Unavailable => "Unavailable",
+            TreeMode::Unavailable => tr(lang, Msg::Unavailable),
         };
 
         #[allow(unused_mut)]
         let mut toolbar = row![
             text(format!("[{mode_label}]")).size(11),
-            button(text("Refresh").size(11))
-                .padding([2, 6])
-                .style(crate::ui_style::secondary_button)
-                .on_press(ProjectTreePaneMessage::RefreshPressed),
+            button(
+                text(tr(lang, Msg::Refresh))
+                    .size(11)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .padding([2, 6])
+            .style(crate::ui_style::secondary_button)
+            .on_press(ProjectTreePaneMessage::RefreshPressed),
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center);
@@ -401,48 +406,51 @@ impl ProjectTreePaneState {
         #[cfg(not(target_arch = "wasm32"))]
         if self.mode == TreeMode::LocalNative || self.mode == TreeMode::Uninitialized {
             toolbar = toolbar.push(
-                button(text("Open Folder").size(11))
-                    .padding([2, 6])
-                    .style(crate::ui_style::secondary_button)
-                    .on_press(ProjectTreePaneMessage::OpenFolderPressed),
+                button(
+                    text(tr(lang, Msg::OpenFolder))
+                        .size(11)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .padding([2, 6])
+                .style(crate::ui_style::secondary_button)
+                .on_press(ProjectTreePaneMessage::OpenFolderPressed),
             );
         }
 
         let content_elem: Element<'_, ProjectTreePaneMessage> = match self.mode {
-            TreeMode::Unavailable => container(
-                text("backendに接続できないため、WebAssembly環境ではプロジェクトツリーを利用できません。")
-                    .size(12),
-            )
-            .padding(8)
-            .into(),
-            TreeMode::Uninitialized => {
-                container(text("バックエンドに接続中...").size(12))
+            TreeMode::Unavailable => {
+                container(text(tr(lang, Msg::ProjectTreeUnavailable)).size(12))
                     .padding(8)
                     .into()
             }
+            TreeMode::Uninitialized => container(text(tr(lang, Msg::ConnectingToBackend)).size(12))
+                .padding(8)
+                .into(),
             TreeMode::LocalNative => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.local_root.is_none() {
                     container(
                         column![
-                            text("フォルダが開かれていません。").size(12),
-                            button(text("フォルダを開く...").size(12))
-                                .style(crate::ui_style::secondary_button).on_press(ProjectTreePaneMessage::OpenFolderPressed),
+                            text(tr(lang, Msg::NoFolderOpen)).size(12),
+                            button(text(tr(lang, Msg::OpenFolderEllipsis)).size(12))
+                                .style(crate::ui_style::secondary_button)
+                                .on_press(ProjectTreePaneMessage::OpenFolderPressed),
                         ]
                         .spacing(8),
                     )
                     .padding(8)
                     .into()
                 } else {
-                    self.render_tree_view()
+                    self.render_tree_view(lang)
                 }
                 #[cfg(target_arch = "wasm32")]
-                container(text("利用不可").size(12)).into()
+                container(text(tr(lang, Msg::Unavailable)).size(12)).into()
             }
-            TreeMode::Backend => self.render_tree_view(),
+            TreeMode::Backend => self.render_tree_view(lang),
         };
 
-        let mut main_col = column![container(toolbar).padding(4).width(Fill)];
+        // 左のペインが細いときは、ボタンを次の行へ送る
+        let mut main_col = column![container(toolbar.wrap()).padding(4).width(Fill)];
         if let Some(ref err) = self.error_message {
             main_col = main_col.push(container(text(err).size(11)).padding([0, 4]));
         }
@@ -451,19 +459,19 @@ impl ProjectTreePaneState {
         main_col.spacing(2).width(Fill).height(Fill).into()
     }
 
-    fn render_tree_view(&self) -> Element<'_, ProjectTreePaneMessage> {
+    fn render_tree_view(&self, lang: Lang) -> Element<'_, ProjectTreePaneMessage> {
         let mut rows = Vec::new();
 
         if let Some(root_node) = self.nodes.get("")
             && let Some(ref children) = root_node.children
         {
             for child_key in children {
-                self.render_node_rows(child_key, 0, &mut rows);
+                self.render_node_rows(child_key, 0, lang, &mut rows);
             }
         }
 
         if rows.is_empty() {
-            return container(text("(空のディレクトリ)").size(11))
+            return container(text(tr(lang, Msg::EmptyDirectory)).size(11))
                 .padding(8)
                 .into();
         }
@@ -476,6 +484,7 @@ impl ProjectTreePaneState {
         &'a self,
         path: &'a str,
         depth: usize,
+        lang: Lang,
         rows: &mut Vec<Element<'a, ProjectTreePaneMessage>>,
     ) {
         let Some(node) = self.nodes.get(path) else {
@@ -534,14 +543,14 @@ impl ProjectTreePaneState {
         if is_expanded && node.is_dir {
             if let Some(ref children) = node.children {
                 for child_key in children {
-                    self.render_node_rows(child_key, depth + 1, rows);
+                    self.render_node_rows(child_key, depth + 1, lang, rows);
                 }
             } else {
                 let loading_indent = ((depth + 1) * 14) as f32;
                 rows.push(
                     row![
                         container(text("").size(11)).width(Length::Fixed(loading_indent)),
-                        text("読み込み中...").size(11),
+                        text(tr(lang, Msg::Loading)).size(11),
                     ]
                     .spacing(2)
                     .into(),

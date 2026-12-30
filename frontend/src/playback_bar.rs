@@ -3,6 +3,7 @@
 use iced::widget::{Space, button, row, slider, text};
 use iced::{Alignment, Element, Length, Padding};
 
+use crate::i18n::{self, Lang, Msg, tr};
 use crate::playback::{LoopMode, MAX_FPS, MIN_FPS, PlaybackAction};
 use crate::ui_style::palette;
 
@@ -24,6 +25,7 @@ pub struct PlaybackBarInput {
 /// フレームが 2 つ以上あるときだけ、バーを出す。1 つ以下なら `None`。
 pub fn view_playback_bar<'a, Message: Clone + 'a>(
     input: &PlaybackBarInput,
+    lang: Lang,
     on_action: impl Fn(PlaybackAction) -> Message + Copy + 'a,
 ) -> Option<Element<'a, Message>> {
     if input.total < 2 {
@@ -45,9 +47,9 @@ pub fn view_playback_bar<'a, Message: Clone + 'a>(
 
     let frame_text = match (input.current, &input.label) {
         (Some(i), Some(label)) => format!("{label} ({}/{})", i + 1, input.total),
-        (Some(i), None) => format!("frame {}/{}", i + 1, input.total),
-        _ if input.all_label => format!("All models ({})", input.total),
-        _ => format!("{} frames", input.total),
+        (Some(i), None) => i18n::frame_position_label(lang, i + 1, input.total),
+        _ if input.all_label => i18n::playback_all_models_label(lang, input.total),
+        _ => i18n::frames_count_label(lang, input.total),
     };
 
     let fps_slider = slider(MIN_FPS..=MAX_FPS, input.fps, move |v| {
@@ -55,7 +57,7 @@ pub fn view_playback_bar<'a, Message: Clone + 'a>(
     })
     .width(Length::Fixed(80.0));
 
-    let loop_button = button(text(format!("Loop: {}", input.loop_mode.label())).size(11))
+    let loop_button = button(text(i18n::loop_label(lang, input.loop_mode)).size(11))
         .padding(Padding::from([2, 8]))
         .style(crate::ui_style::secondary_button)
         .on_press(on_action(PlaybackAction::SetLoopMode(
@@ -67,7 +69,7 @@ pub fn view_playback_bar<'a, Message: Clone + 'a>(
             btn("|◀", PlaybackAction::First),
             btn("◀", PlaybackAction::Prev),
             btn(
-                if input.playing { "Pause" } else { "Play" },
+                tr(lang, if input.playing { Msg::Pause } else { Msg::Play }),
                 PlaybackAction::PlayPause
             ),
             btn("▶", PlaybackAction::Next),
@@ -106,10 +108,12 @@ mod tests {
 
     #[test]
     fn test_bar_is_shown_only_with_two_or_more_frames() {
-        assert!(view_playback_bar::<PlaybackAction>(&input(0), |a| a).is_none());
-        assert!(view_playback_bar::<PlaybackAction>(&input(1), |a| a).is_none());
-        assert!(view_playback_bar::<PlaybackAction>(&input(2), |a| a).is_some());
-        assert!(view_playback_bar::<PlaybackAction>(&input(20), |a| a).is_some());
+        for lang in [Lang::En, Lang::Ja] {
+            assert!(view_playback_bar::<PlaybackAction>(&input(0), lang, |a| a).is_none());
+            assert!(view_playback_bar::<PlaybackAction>(&input(1), lang, |a| a).is_none());
+            assert!(view_playback_bar::<PlaybackAction>(&input(2), lang, |a| a).is_some());
+            assert!(view_playback_bar::<PlaybackAction>(&input(20), lang, |a| a).is_some());
+        }
     }
 
     #[test]
@@ -123,7 +127,7 @@ mod tests {
             i.current = current;
             i.label = label;
             i.playing = playing;
-            assert!(view_playback_bar::<PlaybackAction>(&i, |a| a).is_some());
+            assert!(view_playback_bar::<PlaybackAction>(&i, Lang::En, |a| a).is_some());
         }
     }
 }

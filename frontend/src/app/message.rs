@@ -37,15 +37,17 @@ impl PaneKind {
     /// 2 つ目のグループ。中央を左右に分割したときの右側（以前の `CenterRight`）
     pub const CENTER_RIGHT: PaneKind = PaneKind::Group(GroupId(1));
 
-    pub fn title(&self) -> &'static str {
-        match *self {
-            PaneKind::Left => "Explorer / Playbook",
-            PaneKind::Right => "Inspector",
-            PaneKind::Bottom => "Bottom Panels",
+    pub fn title(&self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::{Msg, tr};
+        let msg = match *self {
+            PaneKind::Left => Msg::ExplorerPlaybook,
+            PaneKind::Right => Msg::Inspector,
+            PaneKind::Bottom => Msg::BottomPanels,
             // エディタのグループは、どのタブでも置けるので、見出しは表示中のタブの名前にする（`Yui::view`）。
             // これは、タブのない（空の）グループの見出し。
-            PaneKind::Group(_) => "Editor",
-        }
+            PaneKind::Group(_) => Msg::Editor,
+        };
+        tr(lang, msg)
     }
 
     /// 保存の YAML のキー（以前の `serde(rename_all = "snake_case")` と同じ名前）

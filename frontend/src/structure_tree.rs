@@ -5,6 +5,7 @@
 //! 各ノードの展開/折りたたみ、選択（3Dビューポートへのハイライト反映）、
 //! およびコンテキストメニュー操作を提供する。
 
+use crate::i18n::{self, Lang, Msg, tr};
 use crate::ui_style::palette;
 use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, text};
 use iced::{Alignment, Border, Element, Length, Padding};
@@ -114,6 +115,7 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
     atom_group: Option<&'a AtomGroup>,
     sec_map: &'a SecondaryStructureMap,
     active_model: Option<&'a str>,
+    lang: Lang,
     on_action: impl Fn(StructureTreeAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let group = match atom_group {
@@ -121,14 +123,14 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
         _ => {
             return container(
                 column![
-                    text("Structure Tree")
+                    text(tr(lang, Msg::StructureTree))
                         .size(13)
                         .color(palette().text_secondary),
                     Space::new().height(Length::Fixed(12.0)),
-                    text("No structure loaded")
+                    text(tr(lang, Msg::NoStructureLoaded))
                         .size(12)
                         .color(palette().text_subtle),
-                    text("Load a peptide or structure to explore")
+                    text(tr(lang, Msg::LoadStructureHint))
                         .size(11)
                         .color(palette().text_faint),
                 ]
@@ -152,7 +154,7 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
                 .size(12)
                 .color(palette().text_secondary)
                 .width(Length::Fill),
-            text(format!("{} models", models_count))
+            text(i18n::models_count_label(lang, models_count))
                 .size(10)
                 .color(palette().text_faint)
                 .wrapping(iced::widget::text::Wrapping::None),
@@ -169,7 +171,7 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
         let model_label = match (active_model, current_idx) {
             (Some(act), Some(idx)) => format!("{act} ({}/{models_count})", idx + 1),
             (Some(act), None) => format!("{act} (?/{models_count})"),
-            (None, _) => format!("All ({models_count})"),
+            (None, _) => i18n::all_models_label(lang, models_count),
         };
 
         let prev_model = match current_idx {
@@ -204,21 +206,33 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
             .style(crate::ui_style::secondary_button)
             .on_press(on_action(StructureTreeAction::SelectModel(next_model)));
 
-        let all_btn = button(text("All").size(10))
-            .padding(Padding::from([2, 5]))
-            .style(crate::ui_style::secondary_button)
-            .on_press(on_action(StructureTreeAction::SelectModel(None)));
+        let all_btn = button(
+            text(tr(lang, Msg::AllModels))
+                .size(10)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .padding(Padding::from([2, 5]))
+        .style(crate::ui_style::secondary_button)
+        .on_press(on_action(StructureTreeAction::SelectModel(None)));
 
+        // 左のペインが細いときは、ボタンを次の行へ送る
         let model_selector_row = row![
-            text("Model:").size(11).color(palette().text_secondary),
+            text(tr(lang, Msg::ModelLabel))
+                .size(11)
+                .color(palette().text_secondary)
+                .wrapping(iced::widget::text::Wrapping::None),
             prev_btn,
-            text(model_label).size(11).color(palette().text),
+            text(model_label)
+                .size(11)
+                .color(palette().text)
+                .wrapping(iced::widget::text::Wrapping::None),
             next_btn,
             all_btn,
         ]
         .spacing(6)
         .align_y(Alignment::Center)
-        .padding(Padding::from([2, 6]));
+        .padding(Padding::from([2, 6]))
+        .wrap();
 
         tree_rows = tree_rows.push(model_selector_row);
     }
@@ -239,7 +253,8 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
             0,
             &m_key,
             &m_label,
-            format!("({} chains)", chain_count),
+            &i18n::model_node_label(lang, model_key),
+            i18n::chains_count_label(lang, chain_count),
             m_is_expanded,
             m_is_selected,
             false,
@@ -264,7 +279,8 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
                     1,
                     &c_key,
                     &c_label,
-                    format!("({} res)", res_count),
+                    &i18n::chain_node_label(lang, chain_key),
+                    i18n::residues_count_label(lang, res_count),
                     c_is_expanded,
                     c_is_selected,
                     false,
@@ -287,18 +303,21 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
 
                         let res_path = format!("/{model_key}/{chain_key}/{res_key}/");
                         let ss_badge = match sec_map.get(&res_path).copied() {
-                            Some(SecondaryStructureKind::Helix) => " [Helix]",
-                            Some(SecondaryStructureKind::Sheet) => " [Sheet]",
-                            Some(SecondaryStructureKind::Loop) => " [Loop]",
-                            None => "",
-                        };
+                            Some(SecondaryStructureKind::Helix) => Some(Msg::Helix),
+                            Some(SecondaryStructureKind::Sheet) => Some(Msg::Sheet),
+                            Some(SecondaryStructureKind::Loop) => Some(Msg::LoopRegion),
+                            None => None,
+                        }
+                        .map(|msg| format!(" [{}]", tr(lang, msg)))
+                        .unwrap_or_default();
 
                         let atom_count = residue.get_number_of_atoms();
                         tree_rows = tree_rows.push(render_tree_row(
                             2,
                             &r_key,
                             &r_label,
-                            format!("({} atoms){ss_badge}", atom_count),
+                            &r_label,
+                            format!("{}{ss_badge}", i18n::atoms_count_label(lang, atom_count)),
                             r_is_expanded,
                             r_is_selected,
                             false,
@@ -320,6 +339,7 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
                                 tree_rows = tree_rows.push(render_tree_row(
                                     3,
                                     &a_key,
+                                    &a_label,
                                     &a_label,
                                     atom.symbol().unwrap_or("X").to_string(),
                                     false,
@@ -343,11 +363,15 @@ pub fn view_structure_tree<'a, Message: Clone + 'a>(
 }
 
 /// 単一ツリー行の描画ヘルパー
+///
+/// `label` はアクションに載せる名前（右クリックのメニューやステータスバーにも使うので、英語のまま）、
+/// `shown` は行に表示する文字（言語に合わせる）。
 #[allow(clippy::too_many_arguments)]
 fn render_tree_row<'a, Message: Clone + 'a>(
     indent_level: usize,
     key: &str,
     label: &str,
+    shown: &str,
     detail: String,
     is_expanded: bool,
     is_selected: bool,
@@ -397,7 +421,7 @@ fn render_tree_row<'a, Message: Clone + 'a>(
     };
 
     let label_row = row![
-        text(label.to_string()).size(11).color(label_color),
+        text(shown.to_string()).size(11).color(label_color),
         Space::new().width(Length::Fixed(4.0)),
         text(detail).size(10).color(palette().text_faint),
     ]
@@ -549,11 +573,11 @@ mod tests {
         let sec_map = SecondaryStructureMap::new();
         // None の場合
         let _elem: Element<'_, StructureTreeAction> =
-            view_structure_tree(&state, None, &sec_map, None, |a| a);
+            view_structure_tree(&state, None, &sec_map, None, Lang::En, |a| a);
         // 空の AtomGroup の場合
         let empty_group = AtomGroup::with_name("empty");
         let _elem2: Element<'_, StructureTreeAction> =
-            view_structure_tree(&state, Some(&empty_group), &sec_map, None, |a| a);
+            view_structure_tree(&state, Some(&empty_group), &sec_map, None, Lang::Ja, |a| a);
     }
 
     #[test]
@@ -564,28 +588,46 @@ mod tests {
         // 折りたたみ状態での描画
         {
             let _elem: Element<'_, StructureTreeAction> =
-                view_structure_tree(&state, Some(&fragment), &sec_map, None, |a| a);
+                view_structure_tree(&state, Some(&fragment), &sec_map, None, Lang::En, |a| a);
         }
 
         // Model を展開
         state.expand("m:model_1");
         {
-            let _elem: Element<'_, StructureTreeAction> =
-                view_structure_tree(&state, Some(&fragment), &sec_map, Some("model_1"), |a| a);
+            let _elem: Element<'_, StructureTreeAction> = view_structure_tree(
+                &state,
+                Some(&fragment),
+                &sec_map,
+                Some("model_1"),
+                Lang::Ja,
+                |a| a,
+            );
         }
 
         // Chain を展開
         state.expand("c:model_1:A");
         {
-            let _elem: Element<'_, StructureTreeAction> =
-                view_structure_tree(&state, Some(&fragment), &sec_map, Some("model_1"), |a| a);
+            let _elem: Element<'_, StructureTreeAction> = view_structure_tree(
+                &state,
+                Some(&fragment),
+                &sec_map,
+                Some("model_1"),
+                Lang::Ja,
+                |a| a,
+            );
         }
 
         // Residue を展開
         state.expand("r:model_1:A:1");
         {
-            let _elem: Element<'_, StructureTreeAction> =
-                view_structure_tree(&state, Some(&fragment), &sec_map, Some("model_1"), |a| a);
+            let _elem: Element<'_, StructureTreeAction> = view_structure_tree(
+                &state,
+                Some(&fragment),
+                &sec_map,
+                Some("model_1"),
+                Lang::Ja,
+                |a| a,
+            );
         }
     }
 
@@ -602,11 +644,11 @@ mod tests {
 
         // 1. active_model が None の場合（All 表示）
         let _elem_all: Element<'_, StructureTreeAction> =
-            view_structure_tree(&state, Some(&group), &sec_map, None, |a| a);
+            view_structure_tree(&state, Some(&group), &sec_map, None, Lang::En, |a| a);
 
         // 2. active_model が "1" の場合
         let _elem_m1: Element<'_, StructureTreeAction> =
-            view_structure_tree(&state, Some(&group), &sec_map, Some("1"), |a| a);
+            view_structure_tree(&state, Some(&group), &sec_map, Some("1"), Lang::Ja, |a| a);
     }
 
     #[test]

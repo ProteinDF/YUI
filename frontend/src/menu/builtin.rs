@@ -660,11 +660,6 @@ fn register_view_menu(menus: &mut MenuRegistry) {
         // ループの方法は、押すたびに次の方法へ切り替える（メニューを長くしないため）
         let next_loop = ctx.loop_mode.next();
         let t = |msg: Msg| tr(ctx.lang, msg);
-        let loop_name = match ctx.loop_mode {
-            crate::playback::LoopMode::Once => Msg::LoopOnce,
-            crate::playback::LoopMode::Repeat => Msg::LoopRepeat,
-            crate::playback::LoopMode::PingPong => Msg::LoopPingPong,
-        };
         vec![
             MenuItem::Separator,
             MenuItem::Heading(t(Msg::Playback).to_string()),
@@ -676,7 +671,7 @@ fn register_view_menu(menus: &mut MenuRegistry) {
             command(t(Msg::NextFrame), "playback.next"),
             MenuItem::Command(
                 CommandItem::new(
-                    format!("{} {}", t(Msg::Loop), t(loop_name)),
+                    i18n::loop_label(ctx.lang, ctx.loop_mode),
                     CommandInvocation::new(
                         "playback.set_loop",
                         json!({ "mode": next_loop.as_str() }),
@@ -762,15 +757,8 @@ fn register_view_menu(menus: &mut MenuRegistry) {
         items.push(dropdown_item(t(Msg::StereoView), "view.stereo_view"));
         items.push(MenuItem::Separator);
         items.extend(crate::pane_view::PlotKind::ALL.map(|kind| {
-            use crate::pane_view::PlotKind;
-            let name = match kind {
-                PlotKind::AtomPositions => t(Msg::PlotAtomPositions),
-                PlotKind::Ramachandran => t(Msg::RamachandranPlot),
-                // View メニューには出さない（`ALL` にない）
-                PlotKind::Pytools => kind.label(),
-            };
             MenuItem::Command(CommandItem::new(
-                name,
+                kind.label(ctx.lang),
                 CommandInvocation::new("view.open_plot", json!({ "kind": kind.as_str() })),
                 ItemStyle::DROPDOWN,
             ))

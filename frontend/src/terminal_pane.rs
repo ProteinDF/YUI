@@ -3,6 +3,7 @@
 //! architecture.md 13.2節・13.4節に基づき、backend の PTY セッションと通信し、
 //! vt100 クレートで ANSI/VT エスケープシーケンスをパースしてセルグリッドを描画します。
 
+use crate::i18n::{self, Lang, Msg, tr};
 use crate::terminal_grid::{GridCell, TerminalGrid};
 use crate::ui_style::palette;
 use iced::keyboard::key::Named;
@@ -187,6 +188,39 @@ pub enum TerminalPaneMessage {
     Error(String),
 }
 
+/// ツールバーに出す接続の状態。文字は保存せず、表示するときに言語に合わせて作る
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalStatus {
+    /// まだ接続していない
+    Idle,
+    ConnectingPty,
+    // ローカルのシェルはデスクトップ版だけなので、wasm では作られない
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    StartingLocalShell,
+    Disconnected,
+    ConnectedLocalShell,
+    ConnectedHostPty,
+    /// エラー（本文は訳さない）
+    Error(String),
+}
+
+impl TerminalStatus {
+    /// 指定した言語の表示
+    pub fn label(&self, lang: Lang) -> String {
+        let msg = match self {
+            Self::Idle => Msg::TerminalIdle,
+            Self::ConnectingPty => Msg::ConnectingPty,
+            Self::StartingLocalShell => Msg::StartingLocalShell,
+            Self::Disconnected => Msg::Disconnected,
+            Self::ConnectedLocalShell => Msg::ConnectedLocalShell,
+            Self::ConnectedHostPty => Msg::ConnectedHostPty,
+            // エラーは、前置きも含めて英語のまま
+            Self::Error(err) => return format!("Error: {err}"),
+        };
+        tr(lang, msg).to_string()
+    }
+}
+
 /// ターミナルペインの状態
 /// `ESC[行;列f`（HVP）を `ESC[行;列H`（CUP）に読み替える状態機械。
 /// 読み込みの区切りをまたぐ制御列にも対応する（途中まで届いた `ESC[` の続きは、次の読み込みで続ける）。
@@ -236,7 +270,7 @@ pub struct TerminalPaneState {
     hvp: HvpRewriter,
     pub connected: bool,
     pub connect_requested: bool,
-    pub status_text: String,
+    pub status: TerminalStatus,
     pub command_input: String,
     pub rows: u16,
     pub cols: u16,
@@ -276,7 +310,7 @@ impl Default for TerminalPaneState {
             hvp,
             connected: false,
             connect_requested: false,
-            status_text: String::from("Disconnected (click Connect to start Host shell)"),
+            status: TerminalStatus::Idle,
             command_input: String::new(),
             rows,
             cols,
@@ -435,7 +469,7 @@ impl TerminalPaneState {
                 self.connect_rows = self.rows;
                 self.connect_cols = self.cols;
                 self.connect_requested = true;
-                self.status_text = String::from("Connecting to PTY session...");
+                self.status = TerminalStatus::ConnectingPty;
             }
             #[cfg(not(target_arch = "wasm32"))]
             TerminalPaneMessage::ConnectLocalPressed => {
@@ -443,13 +477,13 @@ impl TerminalPaneState {
                 self.connect_rows = self.rows;
                 self.connect_cols = self.cols;
                 self.connect_requested = true;
-                self.status_text = String::from("Starting the local shell...");
+                self.status = TerminalStatus::StartingLocalShell;
             }
             TerminalPaneMessage::DisconnectPressed => {
                 self.connect_requested = false;
                 self.connected = false;
                 self.input_sender = None;
-                self.status_text = String::from("Disconnected");
+                self.status = TerminalStatus::Disconnected;
             }
             TerminalPaneMessage::CommandInputChanged(cmd) => {
                 self.command_input = cmd;
@@ -538,23 +572,23 @@ impl TerminalPaneState {
                 self.connect_requested = true;
                 // つないだら、すぐに画面へ直接入力できるように、フォーカスを渡す（押した位置は関係しない）
                 self.focused = true;
-                self.status_text = String::from(if self.local {
-                    "Connected (local shell)"
+                self.status = if self.local {
+                    TerminalStatus::ConnectedLocalShell
                 } else {
-                    "Connected (Host PTY Active)"
-                });
+                    TerminalStatus::ConnectedHostPty
+                };
             }
             TerminalPaneMessage::Disconnected => {
                 self.connected = false;
                 self.connect_requested = false;
                 self.input_sender = None;
-                self.status_text = String::from("Disconnected");
+                self.status = TerminalStatus::Disconnected;
             }
             TerminalPaneMessage::Error(err) => {
                 self.connected = false;
                 self.connect_requested = false;
                 self.input_sender = None;
-                self.status_text = format!("Error: {err}");
+                self.status = TerminalStatus::Error(err);
             }
         }
     }
@@ -732,25 +766,28 @@ impl CellStyle {
 
 impl TerminalPaneState {
     /// ターミナルペインの UI 構築
-    pub fn view(&self) -> Element<'_, TerminalPaneMessage> {
+    pub fn view(&self, lang: Lang) -> Element<'_, TerminalPaneMessage> {
         // 1. 上部コントロールバー
         let connect_button = if self.connected {
-            button(text("Disconnect").size(12))
+            button(text(tr(lang, Msg::Disconnect)).size(12))
                 .style(crate::ui_style::secondary_button)
                 .on_press(TerminalPaneMessage::DisconnectPressed)
         } else {
-            button(text("Connect (Host)").size(12))
+            button(text(tr(lang, Msg::ConnectHost)).size(12))
                 .style(crate::ui_style::secondary_button)
                 .on_press(TerminalPaneMessage::ConnectPressed)
         };
 
-        let status_label = text(&self.status_text).size(12);
+        let status_label = text(self.status.label(lang)).size(12);
         let input_line_button = button(
-            text(if self.show_input_line {
-                "Hide input line"
-            } else {
-                "Show input line"
-            })
+            text(tr(
+                lang,
+                if self.show_input_line {
+                    Msg::HideInputLine
+                } else {
+                    Msg::ShowInputLine
+                },
+            ))
             .size(12),
         )
         .style(crate::ui_style::secondary_button)
@@ -763,7 +800,7 @@ impl TerminalPaneState {
             connect_controls
         } else {
             connect_controls.push(
-                button(text("Connect (Local shell)").size(12))
+                button(text(tr(lang, Msg::ConnectLocalShell)).size(12))
                     .style(crate::ui_style::secondary_button)
                     .on_press(TerminalPaneMessage::ConnectLocalPressed),
             )
@@ -774,9 +811,9 @@ impl TerminalPaneState {
             .align_y(iced::Alignment::Center);
         if self.is_scrolled_back() {
             toolbar = toolbar.push(
-                text(format!(
-                    "History: {} lines up (type, or Shift+PageDown, to return)",
-                    self.parser.screen().scrollback()
+                text(i18n::terminal_history_label(
+                    lang,
+                    self.parser.screen().scrollback(),
                 ))
                 .size(12)
                 .color(palette().terminal_cursor),
@@ -939,13 +976,14 @@ impl TerminalPaneState {
         );
 
         // 3. 下部入力バー & クイックキー
-        let input_field = text_input("Type command here and press Enter...", &self.command_input)
+        let input_field = text_input(tr(lang, Msg::CommandPlaceholder), &self.command_input)
             .on_input(TerminalPaneMessage::CommandInputChanged)
             .on_submit(TerminalPaneMessage::CommandSubmitted)
             .size(12)
             .width(Fill);
 
-        let enter_btn = button(text("Send ⏎").size(12))
+        // キーの記号は、言語に関係なく付ける
+        let enter_btn = button(text(format!("{} ⏎", tr(lang, Msg::SendCommand))).size(12))
             .style(crate::ui_style::secondary_button)
             .on_press(TerminalPaneMessage::CommandSubmitted);
 
@@ -957,14 +995,14 @@ impl TerminalPaneState {
             .style(crate::ui_style::secondary_button)
             .on_press(TerminalPaneMessage::SendControlKey(vec![0x09]));
 
-        let copy_btn = button(text("Copy").size(12))
+        let copy_btn = button(text(tr(lang, Msg::CopyText)).size(12))
             .style(crate::ui_style::secondary_button)
             .on_press_maybe(
                 self.selection
                     .is_some()
                     .then_some(TerminalPaneMessage::CopyPressed),
             );
-        let paste_btn = button(text("Paste").size(12))
+        let paste_btn = button(text(tr(lang, Msg::PasteText)).size(12))
             .style(crate::ui_style::secondary_button)
             .on_press(TerminalPaneMessage::PastePressed);
 
@@ -984,11 +1022,16 @@ impl TerminalPaneState {
         .spacing(6)
         .align_y(iced::Alignment::Center);
 
-        column![toolbar, terminal_screen, bottom_bar]
-            .spacing(4)
-            .width(Fill)
-            .height(Fill)
-            .into()
+        // 幅が足りないときは、ボタンや状態の表示を潰さずに、次の行へ送る
+        column![
+            toolbar.wrap().vertical_spacing(4),
+            terminal_screen,
+            bottom_bar
+        ]
+        .spacing(4)
+        .width(Fill)
+        .height(Fill)
+        .into()
     }
 }
 
@@ -1157,10 +1200,43 @@ mod tests {
         state.update(TerminalPaneMessage::ConnectLocalPressed);
         assert!(state.connect_requested && state.local);
         state.update(TerminalPaneMessage::Connected);
-        assert_eq!(state.status_text, "Connected (local shell)");
+        assert_eq!(state.status.label(Lang::En), "Connected (local shell)");
         state.update(TerminalPaneMessage::DisconnectPressed);
         state.update(TerminalPaneMessage::ConnectPressed);
         assert!(state.connect_requested && !state.local);
+    }
+
+    #[test]
+    fn test_status_is_kept_as_a_state_and_labelled_per_language() {
+        let mut state = TerminalPaneState::new();
+        let both = |s: &TerminalPaneState| (s.status.label(Lang::En), s.status.label(Lang::Ja));
+        let same = |en: &str, ja: &str| (en.to_string(), ja.to_string());
+        assert_eq!(
+            both(&state),
+            same(
+                "Disconnected (click Connect to start Host shell)",
+                "未接続 (「接続 (ホスト)」でホストのシェルを起動)"
+            )
+        );
+        state.update(TerminalPaneMessage::ConnectPressed);
+        assert_eq!(
+            both(&state),
+            same("Connecting to PTY session...", "PTY セッションに接続中...")
+        );
+        state.update(TerminalPaneMessage::Connected);
+        assert_eq!(
+            both(&state),
+            same(
+                "Connected (Host PTY Active)",
+                "接続済み (ホストの PTY が動作中)"
+            )
+        );
+        state.update(TerminalPaneMessage::Disconnected);
+        assert_eq!(both(&state), same("Disconnected", "切断しました"));
+        // エラーは、どちらの言語でも英語。端末の画面の文字は変えない
+        state.update(TerminalPaneMessage::Error("boom".to_string()));
+        assert_eq!(both(&state), same("Error: boom", "Error: boom"));
+        assert!(state.parser.screen().contents().is_empty());
     }
 
     #[test]
