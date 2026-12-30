@@ -65,7 +65,7 @@ mkdir -p logs && echo "hello world" >> logs/job.log
 3. The log streams in real-time (`tail -f` style).
 4. Run `echo "second log line" >> logs/job.log` from another terminal and verify that the line appears immediately.
 5. Test the "Filter:" field (`Search/filter lines...`) to filter log lines.
-6. Toggle "Auto Scroll: ON/OFF", test the "Clear" button, and click "Disconnect" to stop.
+6. Append enough lines to scroll (e.g. `seq 1 200 >> logs/job.log`) and verify that "Auto Scroll: ON" keeps the latest line in view, that scrolling up turns it to "Auto Scroll: OFF" and holds the scroll position while new lines arrive (scrolling back down leaves it OFF until clicking the button turns it back ON and jumps to the end), and test "Clear" and "Disconnect".
 
 **Trying the Terminal:**
 1. In the Bottom pane, select the "Terminal" tab.

@@ -65,7 +65,7 @@ mkdir -p logs && echo "hello world" >> logs/job.log
 3. リアルタイムに `tail -f` 風のストリーミングが開始される。
 4. 別ターミナルから `echo "second log line" >> logs/job.log` を実行し、即座にログ行が追記されることを確認。
 5. 「Filter:」入力欄（`Search/filter lines...`）に文字列を入れてフィルタリングを試す。
-6. 「Auto Scroll: ON/OFF」の切り替え、「Clear」ボタンでの画面消去、「Disconnect」ボタンでの切断を試す。
+6. スクロールが出るまで行を追記し（例: `seq 1 200 >> logs/job.log`）、「Auto Scroll: ON」で最新行が表示され続けること、上へスクロールすると自動で「Auto Scroll: OFF」になって新しい行が届いても見ている位置が動かないこと（下端へ戻しても自動で ON には戻らず、ボタンを押すと ON に戻って末尾へ移動すること）を確かめ、「Clear」での画面消去と「Disconnect」での切断を試す。
 
 **ターミナルを試す:**
 1. Bottomペインで「Terminal」タブを選択。
