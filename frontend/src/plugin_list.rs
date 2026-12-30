@@ -126,15 +126,13 @@ pub fn toggled_names(rows: &[Row], name: &str) -> Vec<String> {
 /// View メニューに「Plugins...」を足す（ネイティブ版だけ）
 pub fn register(commands: &mut CommandRegistry, menus: &mut MenuRegistry) {
     commands.register_plain("view.plugins", || crate::app::Message::PluginsDialogOpen);
-    menus.contribute_item(
-        location::VIEW,
-        400,
-        MenuItem::Command(CommandItem::new(
-            "Plugins...",
+    menus.contribute(location::VIEW, 400, |ctx| {
+        vec![MenuItem::Command(CommandItem::new(
+            crate::i18n::tr(ctx.lang, crate::i18n::Msg::Plugins),
             CommandInvocation::plain("view.plugins"),
             ItemStyle::DROPDOWN,
-        )),
-    );
+        ))]
+    });
 }
 
 /// プラグインの一覧の画面（モーダル）。`on_toggle` は名前を受けて、その項目を切り替える。

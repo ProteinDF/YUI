@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::fonts;
+use crate::i18n::{Lang, LanguageSetting};
 use crate::selection::HighlightStyle;
 use crate::ui_style::{self, ThemeKind, UiSettings};
 
@@ -62,6 +63,7 @@ pub const DEFAULT_SETTINGS_TEMPLATE: &str = "\
 
 # Look of the menus and the tabs. A value out of range is replaced by the default shown here.
 #ui:
+#  language: auto            # language of the menus: \"auto\" (follow the system), \"en\" or \"ja\". Also changed by View -> Language.
 #  tab_style: underline      # \"underline\" (an accent line under the selected tab) or \"filled\" (a filled background)
 #  tab_font_size: 12         # tab label size in pixels, 8 - 24
 #  corner_radius: 8          # corner radius of menus and dialogs in pixels (items use half of it), 0 - 16
@@ -182,6 +184,8 @@ pub struct UserSettings {
     pub terminal: TerminalSettings,
     /// メニューとタブの見た目（`ui:`）
     pub ui: UiSettings,
+    /// 画面の言語（`ui: language:`。書かれていなければ auto）
+    pub language: LanguageSetting,
     /// 読み込むプラグインの名前（`plugins: enabled:`）。書かれていなければ空（何も読まない）
     pub plugins_enabled: Vec<String>,
     /// Python のプラグインを動かす Python（`plugins: python:`）。書かれていなければ `PATH` の `python3`
@@ -412,8 +416,8 @@ fn parse_plugins_settings(
     }
 }
 
-/// `ui:` の項目（`tab_style`、`tab_font_size`、`corner_radius`、`hide_empty_docks`、`colors` / `dark_colors` /
-/// `light_colors`）。
+/// `ui:` の項目（`language`、`tab_style`、`tab_font_size`、`corner_radius`、`hide_empty_docks`、`colors` /
+/// `dark_colors` / `light_colors`）。
 /// 型が違う・範囲外・知らない色の名前なら、その項目を既定値のままにして警告する。
 fn parse_ui_settings(ui: Option<&serde_yaml::Value>, source: &str, loaded: &mut LoadedSettings) {
     let map = match ui {
@@ -426,6 +430,18 @@ fn parse_ui_settings(ui: Option<&serde_yaml::Value>, source: &str, loaded: &mut 
             return;
         }
     };
+    match map.get("language") {
+        None | Some(serde_yaml::Value::Null) => {}
+        Some(serde_yaml::Value::String(name)) => match LanguageSetting::parse(name) {
+            Some(language) => loaded.settings.language = language,
+            None => loaded.warnings.push(format!(
+                "{source}: ui.language '{name}' is not 'auto', 'en' or 'ja'; using auto"
+            )),
+        },
+        Some(_) => loaded.warnings.push(format!(
+            "{source}: ui.language must be 'auto', 'en' or 'ja'; using auto"
+        )),
+    }
     match map.get("tab_style") {
         None | Some(serde_yaml::Value::Null) => {}
         Some(serde_yaml::Value::String(name)) => match ui_style::TabStyle::parse(name) {
@@ -719,6 +735,52 @@ pub fn set_startup(loaded: LoadedSettings) {
     let _ = STARTUP.set(loaded);
 }
 
+/// 起動時の画面の言語
+#[derive(Debug, Clone, Copy)]
+pub struct StartupLanguage {
+    /// 設定の値（`ui.language`）
+    pub setting: LanguageSetting,
+    /// 実際に使う言語
+    pub lang: Lang,
+    /// 起動時に判定した OS の言語（設定が `auto` でなければ判定していないので `None`）
+    pub os_lang: Option<Lang>,
+    /// OS の言語を判定する関数（あとで `auto` を選び、まだ判定していないときに使う）
+    pub detect_os_lang: fn() -> Lang,
+}
+
+/// 記録していないとき（テスト）は英語で、OS の言語は読まない
+impl Default for StartupLanguage {
+    fn default() -> Self {
+        Self {
+            setting: LanguageSetting::Auto,
+            lang: Lang::En,
+            os_lang: None,
+            detect_os_lang: || Lang::En,
+        }
+    }
+}
+
+static STARTUP_LANGUAGE: OnceLock<StartupLanguage> = OnceLock::new();
+
+/// 起動時の言語を決めて記録する（`main` で 1 回だけ呼ぶ。OS の言語を読むのは、この経路だけ）。
+pub fn set_startup_language(setting: LanguageSetting) {
+    fn detect() -> Lang {
+        LanguageSetting::Auto.resolve()
+    }
+    let os_lang = (setting == LanguageSetting::Auto).then(detect);
+    let _ = STARTUP_LANGUAGE.set(StartupLanguage {
+        setting,
+        lang: os_lang.unwrap_or_else(|| setting.resolve()),
+        os_lang,
+        detect_os_lang: detect,
+    });
+}
+
+/// 起動時の言語（記録していなければ英語）
+pub fn startup_language() -> StartupLanguage {
+    STARTUP_LANGUAGE.get().copied().unwrap_or_default()
+}
+
 /// 起動時に読んだ設定のテーマ（設定を記録していなければ暗いテーマ）
 pub fn startup_theme() -> ThemeKind {
     STARTUP.get().map(|l| l.settings.theme).unwrap_or_default()
@@ -762,11 +824,215 @@ pub fn set_key_in_text(text: &str, key: &str, value: &str) -> String {
     out
 }
 
-/// 設定の 1 項目（トップレベルの `key`）を、利用者ごとの設定に書き込む（ネイティブ版: 設定ファイル。ファイルがなければ雛形から作る）。
-/// 他の設定とコメントは残す。失敗したときは、画面に出す説明を返す。
-#[cfg(not(target_arch = "wasm32"))]
+/// 設定の 1 項目（トップレベルの `key`）を、利用者ごとの設定に書き込む（ネイティブ版: 設定ファイル、
+/// ブラウザ版: `localStorage`。なければ雛形から作る）。他の設定とコメントは残す。失敗したときは、画面に出す説明を返す。
 pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
     edit_settings_file(|current| set_key_in_text(current, key, value))
+}
+
+/// 選んだ画面の言語を、利用者ごとの設定の `ui: language:` に書き込む
+pub fn save_language(setting: LanguageSetting) -> Result<(), String> {
+    edit_settings_file(|current| set_ui_language_in_text(current, setting.as_str()))
+}
+
+/// `save_language` の、書く先を指定する版（試験で、本物の設定を使わないため）。
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub fn save_language_at(path: &Path, setting: LanguageSetting) -> Result<(), String> {
+    edit_settings_file_at(path, |current| {
+        set_ui_language_in_text(current, setting.as_str())
+    })
+}
+
+/// 設定の文字列の、`ui:` の下の `language:` だけを書き換える。コメント、空行、他の項目は残す。
+///
+/// `language:` が無ければ `ui:` の直下に、`ui:` が無ければ末尾に足す。`ui: {...}` の形は、その中に書く。
+pub fn set_ui_language_in_text(text: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let join = |lines: &[String]| {
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    };
+    let Some(ui) = lines.iter().position(|l| yaml_key_rest(l, "ui").is_some()) else {
+        lines.push("ui:".to_string());
+        lines.push(format!("  language: {value}"));
+        return join(&lines);
+    };
+
+    let rest = yaml_key_rest(&lines[ui], "ui").unwrap_or_default();
+    let comment = rest[yaml_comment_start(rest)..].to_string();
+    // アンカー（`&a`）とタグ（`!x`）は読み飛ばして、値を調べる
+    let mut inline = rest[..yaml_comment_start(rest)].trim();
+    while inline.starts_with(['&', '!']) {
+        inline = inline
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, tail)| tail.trim_start());
+    }
+    // `line` 行目の `column` バイト目が、文字列全体の何バイト目か
+    let offset = |line: usize, column: usize| {
+        lines[..line].iter().map(|l| l.len() + 1).sum::<usize>() + column
+    };
+
+    if inline.starts_with('{') {
+        let column = lines[ui].find('{').unwrap_or_default();
+        let open = offset(ui, column);
+        return set_language_in_flow_mapping(&join(&lines), open, value);
+    }
+    if !inline.is_empty() {
+        // 対応表でない値（`~` など）は、残す項目がないので、節の形にする
+        lines[ui] = format!("ui:{comment}");
+        lines.insert(ui + 1, format!("  language: {value}"));
+        return join(&lines);
+    }
+
+    let indent_of = |l: &str| l.len() - l.trim_start().len();
+    let significant = |l: &str| !l.trim().is_empty() && !l.trim_start().starts_with('#');
+    let first_child = (ui + 1..lines.len())
+        .find(|&i| significant(&lines[i]))
+        .filter(|&i| indent_of(&lines[i]) > 0);
+    let Some(first_child) = first_child else {
+        lines.insert(ui + 1, format!("  language: {value}"));
+        return join(&lines);
+    };
+    let indent = indent_of(&lines[first_child]);
+    if lines[first_child].trim_start().starts_with('{') {
+        let open = offset(first_child, indent);
+        return set_language_in_flow_mapping(&join(&lines), open, value);
+    }
+
+    // `ui:` の節の中で、直下の `language:` を探す（より深い入れ子は対象にしない）
+    let found = (first_child..lines.len())
+        .take_while(|&i| !significant(&lines[i]) || indent_of(&lines[i]) > 0)
+        .find(|&i| {
+            indent_of(&lines[i]) == indent
+                && yaml_key_rest(lines[i].trim_start(), "language").is_some()
+        });
+    let pad = " ".repeat(indent);
+    let Some(found) = found else {
+        lines.insert(ui + 1, format!("{pad}language: {value}"));
+        return join(&lines);
+    };
+    let rest = yaml_key_rest(lines[found].trim_start(), "language").unwrap_or_default();
+    let comment = rest[yaml_comment_start(rest)..].to_string();
+    lines[found] = format!("{pad}language: {value}{comment}");
+    // 値が次の行に続いていたら、その行は捨てる（コメントと空行は残す）
+    let mut next = found + 1;
+    while next < lines.len() {
+        if !significant(&lines[next]) {
+            next += 1;
+        } else if indent_of(&lines[next]) > indent {
+            lines.remove(next);
+        } else {
+            break;
+        }
+    }
+    join(&lines)
+}
+
+/// `line` が `key:` で始まるなら、`:` より後ろを返す（キーは引用符で囲まれていてもよい）
+fn yaml_key_rest<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    [key.to_string(), format!("\"{key}\""), format!("'{key}'")]
+        .iter()
+        .find_map(|k| line.strip_prefix(k.as_str()))
+        .and_then(|r| r.trim_start_matches(' ').strip_prefix(':'))
+        .filter(|r| r.is_empty() || r.starts_with([' ', '\t']))
+}
+
+/// 1 行の値の後ろにあるコメント（前の空白を含む）の始まり。コメントがなければ行の長さ。
+fn yaml_comment_start(rest: &str) -> usize {
+    let value = rest.trim_start();
+    let mut from = rest.len() - value.len();
+    // 引用符で始まる値の中の `#` は、コメントではない
+    if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\''))
+        && let Some(end) = value[1..].find(quote)
+    {
+        from += end + 2;
+    }
+    rest.char_indices()
+        .find(|&(i, c)| i >= from && c == '#' && rest[..i].ends_with([' ', '\t']))
+        .map_or(rest.len(), |(i, _)| rest[..i].trim_end().len())
+}
+
+/// `{ ... }` の形の対応表（`open` は `{` の位置。複数行でもよい）の、直下の `language` を書き換える。
+/// なければ閉じ括弧の前に足す。括弧が閉じていなければ、何も変えない。
+fn set_language_in_flow_mapping(text: &str, open: usize, value: &str) -> String {
+    // 空白とコメントを除いた字句（開始位置、終了位置、文字、深さ）。引用符の文字列は 1 つにまとめる
+    let mut tokens: Vec<(usize, usize, char, usize)> = Vec::new();
+    let mut depth = 0;
+    let mut chars = text[open..]
+        .char_indices()
+        .map(|(i, c)| (i + open, c))
+        .peekable();
+    while let Some((start, c)) = chars.next() {
+        let mut end = start + c.len_utf8();
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '#' && text[..start].ends_with(char::is_whitespace) {
+            while chars.next_if(|&(_, c)| c != '\n').is_some() {}
+            continue;
+        }
+        let token_start = matches!(tokens.last(), Some((_, _, '{' | '[' | ',' | ':', _)));
+        if matches!(c, '"' | '\'') && token_start {
+            while let Some((i, next)) = chars.next() {
+                end = i + next.len_utf8();
+                if c == '"' && next == '\\' {
+                    chars.next();
+                } else if next == c {
+                    // 単一引用符の中の `''` は、引用符 1 文字
+                    if c == '\'' && chars.next_if(|&(_, n)| n == '\'').is_some() {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if matches!(c, '{' | '[') {
+            depth += 1;
+        }
+        tokens.push((start, end, c, depth));
+        if matches!(c, '}' | ']') {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    if depth != 0 || tokens.len() < 2 {
+        return text.to_string();
+    }
+
+    let mut out = text.to_string();
+    for i in 1..tokens.len() - 1 {
+        let (start, _, _, level) = tokens[i];
+        if level != 1 || !matches!(tokens[i - 1].2, '{' | ',') {
+            continue;
+        }
+        let Some(rest) = yaml_key_rest(&text[start..], "language") else {
+            continue;
+        };
+        let after_colon = text.len() - rest.len();
+        let mut old = tokens[i..]
+            .iter()
+            .skip_while(|t| t.0 < after_colon)
+            .take_while(|t| !(t.3 == 1 && matches!(t.2, ',' | '}')));
+        match old.next() {
+            Some(first) => {
+                let end = old.last().map_or(first.1, |t| t.1);
+                out.replace_range(first.0..end, value);
+            }
+            None => out.insert_str(after_colon, &format!(" {value}")),
+        }
+        return out;
+    }
+    let (_, end, last, _) = tokens[tokens.len() - 2];
+    let separator = match last {
+        '{' => "",
+        ',' => " ",
+        _ => ", ",
+    };
+    out.insert_str(end, &format!("{separator}language: {value}"));
+    out
 }
 
 /// 有効にしたプラグインの一覧を、設定ファイルの `plugins: enabled:` に書く（他の設定とコメントは残す）。
@@ -845,9 +1111,9 @@ pub fn set_plugins_enabled_in_text(text: &str, names: &[String]) -> String {
     text
 }
 
-/// 設定の 1 項目を、利用者ごとの設定に書き込む（ブラウザ版: `localStorage`）。
+/// `localStorage` の設定を読み、`edit` で書き換えて書き戻す（なければ雛形から作る）。
 #[cfg(target_arch = "wasm32")]
-pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
+fn edit_settings_file(edit: impl FnOnce(&str) -> String) -> Result<(), String> {
     let storage = web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
         .ok_or_else(|| "localStorage is not available".to_string())?;
@@ -857,7 +1123,7 @@ pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
         .flatten()
         .unwrap_or_else(|| DEFAULT_SETTINGS_TEMPLATE.to_string());
     storage
-        .set_item(STORAGE_KEY, &set_key_in_text(&current, key, value))
+        .set_item(STORAGE_KEY, &edit(&current))
         .map_err(|_| "could not write to localStorage".to_string())
 }
 
@@ -1265,6 +1531,120 @@ mod tests {
         let l = parse_settings("ui: 3\n", "s", &any);
         assert_eq!(l.warnings.len(), 1);
         assert_eq!(l.settings.ui, UiSettings::default());
+    }
+
+    #[test]
+    fn test_ui_language_is_read_and_checked() {
+        assert_eq!(
+            parse_settings("", "s", &any).settings.language,
+            LanguageSetting::Auto
+        );
+        for (name, want) in [
+            ("auto", LanguageSetting::Auto),
+            ("en", LanguageSetting::En),
+            ("ja", LanguageSetting::Ja),
+        ] {
+            let l = parse_settings(&format!("ui:\n  language: {name}\n"), "s", &any);
+            assert!(l.warnings.is_empty(), "{name}: {:?}", l.warnings);
+            assert_eq!(l.settings.language, want, "{name}");
+        }
+        for bad in ["fr", "3", "[ja]"] {
+            let l = parse_settings(&format!("ui:\n  language: {bad}\n"), "s", &any);
+            assert_eq!(l.settings.language, LanguageSetting::Auto, "{bad}");
+            assert_eq!(l.warnings.len(), 1, "{bad}");
+            assert!(l.warnings[0].contains("ui.language"), "{bad}");
+        }
+    }
+
+    /// 書き換えて、読み直すと警告がなく、言語が ja になることを確かめる
+    fn set_ja(text: &str) -> (String, UserSettings) {
+        let out = set_ui_language_in_text(text, "ja");
+        let l = parse_settings(&out, "s", &any);
+        assert!(l.warnings.is_empty(), "{out:?}: {:?}", l.warnings);
+        assert_eq!(l.settings.language, LanguageSetting::Ja, "{out:?}");
+        (out, l.settings)
+    }
+
+    #[test]
+    fn test_set_ui_language_in_a_block() {
+        // 節に足す（字下げは既存のものに合わせる）。行末コメントのある `ui:` も同じ
+        let (out, _) = set_ja("# mine\nui:  # x\n\n    tab_style: filled\ntheme: light\n");
+        assert_eq!(
+            out,
+            "# mine\nui:  # x\n    language: ja\n\n    tab_style: filled\ntheme: light\n"
+        );
+        // 既にある行は、行末コメントを残して置き換える
+        let (out, _) = set_ja("ui:\n  tab_style: filled\n  language: en  # keep\n# end\n");
+        assert_eq!(
+            out,
+            "ui:\n  tab_style: filled\n  language: ja  # keep\n# end\n"
+        );
+        // 値が次の行にある
+        let (out, _) = set_ja("ui:\n  language:\n    en\n  corner_radius: 4\n");
+        assert_eq!(out, "ui:\n  language: ja\n  corner_radius: 4\n");
+        // より深い入れ子の language は触らない
+        let (out, _) = set_ja("ui:\n  extra:\n    language: en\nother:\n  language: en\n");
+        assert_eq!(
+            out,
+            "ui:\n  language: ja\n  extra:\n    language: en\nother:\n  language: en\n"
+        );
+        // 中身のない `ui:`
+        let (out, _) = set_ja("ui:\ntheme: light\n");
+        assert_eq!(out, "ui:\n  language: ja\ntheme: light\n");
+        let (out, _) = set_ja("ui: ~  # x\n");
+        assert_eq!(out, "ui:  # x\n  language: ja\n");
+    }
+
+    #[test]
+    fn test_set_ui_language_without_a_ui_section() {
+        let (out, _) = set_ja("#ui:\n#  language: en\ntheme: light");
+        assert_eq!(
+            out,
+            "#ui:\n#  language: en\ntheme: light\nui:\n  language: ja\n"
+        );
+        let (out, _) = set_ja("");
+        assert_eq!(out, "ui:\n  language: ja\n");
+        // 雛形
+        let (out, settings) = set_ja(DEFAULT_SETTINGS_TEMPLATE);
+        assert!(out.starts_with(DEFAULT_SETTINGS_TEMPLATE));
+        assert_eq!(
+            settings,
+            UserSettings {
+                language: LanguageSetting::Ja,
+                ..UserSettings::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_set_ui_language_in_a_flow_mapping() {
+        for (text, want) in [
+            ("ui: {}\n", "ui: {language: ja}\n"),
+            (
+                "ui: {tab_style: filled}  # x\n",
+                "ui: {tab_style: filled, language: ja}  # x\n",
+            ),
+            (
+                "ui: {language: en, tab_style: filled}\n",
+                "ui: {language: ja, tab_style: filled}\n",
+            ),
+            (
+                "ui: {colors: {accent: \"#ff8800\"}, language: \"en\"}\n",
+                "ui: {colors: {accent: \"#ff8800\"}, language: ja}\n",
+            ),
+            (
+                "ui: {\n  tab_style: filled, # }\n}\ntheme: light\n",
+                "ui: {\n  tab_style: filled, language: ja # }\n}\ntheme: light\n",
+            ),
+            (
+                "ui:\n  {tab_style: filled}\n",
+                "ui:\n  {tab_style: filled, language: ja}\n",
+            ),
+        ] {
+            assert_eq!(set_ja(text).0, want, "{text:?}");
+        }
+        let (_, settings) = set_ja("ui: {tab_style: filled}\n");
+        assert_eq!(settings.ui.tab_style, ui_style::TabStyle::Filled);
     }
 
     #[test]

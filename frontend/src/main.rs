@@ -8,6 +8,7 @@ mod cube_view;
 mod culling;
 mod file_open_dispatch;
 mod fonts;
+mod i18n;
 mod interaction_render;
 mod lod;
 mod log_follow;
@@ -91,6 +92,7 @@ pub fn main() -> iced::Result {
     text_editor_pane::set_scrollbar(loaded.settings.editor.scrollbar.unwrap_or(true));
     crate::ui_style::set_theme(loaded.settings.theme);
     crate::ui_style::set_ui_settings(loaded.settings.ui.clone());
+    user_settings::set_startup_language(loaded.settings.language);
     user_settings::set_startup(loaded);
 
     let result = iced::application(Yui::new, Yui::update, Yui::view)

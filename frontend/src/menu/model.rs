@@ -168,6 +168,10 @@ pub enum MenuTarget {
 /// メニューを組み立てるときの、アプリの状態（項目の「押せるか」「チェック状態」を決める）
 #[derive(Debug, Clone, Default)]
 pub struct MenuContext {
+    /// 項目の表示名に使う言語（既定は英語）
+    pub lang: crate::i18n::Lang,
+    /// 言語の設定（Language の項目のチェック状態）
+    pub language: crate::i18n::LanguageSetting,
     pub show_left: bool,
     pub show_right: bool,
     pub show_bottom: bool,
@@ -241,7 +245,8 @@ impl MenuRegistry {
             });
     }
 
-    /// 決まった項目を足す
+    /// 決まった項目を足す（今はテストだけが使う）
+    #[cfg(test)]
     pub fn contribute_item(&mut self, location: &str, order: i32, item: MenuItem) {
         self.contribute(location, order, move |_| vec![item.clone()]);
     }

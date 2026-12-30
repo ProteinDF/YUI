@@ -8,6 +8,7 @@ use iced::widget::pane_grid::{Axis, Configuration};
 use yui_core::state::{AppState, CameraState};
 
 use crate::PaneKind;
+use crate::i18n::{Lang, LanguageSetting, Msg, tr};
 
 /// メニューのトップレベルカテゴリ
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,12 +19,13 @@ pub enum MenuCategory {
 }
 
 impl MenuCategory {
-    pub fn label(&self) -> &'static str {
-        match self {
-            MenuCategory::File => "File",
-            MenuCategory::View => "View",
-            MenuCategory::Help => "Help",
-        }
+    pub fn label(&self, lang: Lang) -> &'static str {
+        let msg = match self {
+            MenuCategory::File => Msg::File,
+            MenuCategory::View => Msg::View,
+            MenuCategory::Help => Msg::Help,
+        };
+        tr(lang, msg)
     }
 }
 
@@ -92,6 +94,8 @@ pub enum MenuAction {
     ViewSetTheme(crate::ui_style::ThemeKind),
     /// 選択の強調の方法（グロー / ハロー / なし）を選ぶ。利用者ごとの設定に保存する
     ViewSetSelectionHighlight(crate::selection::HighlightStyle),
+    /// 画面の言語（自動 / 英語 / 日本語）を選ぶ。利用者ごとの設定に保存する
+    ViewSetLanguage(LanguageSetting),
 
     // --- Help メニュー ---
     /// About ダイアログの表示切替
@@ -325,13 +329,13 @@ use iced::widget::{button, column, container, mouse_area, row, text};
 use iced::{Alignment, Element, Fill, Size};
 
 /// メニューバーのボタン（File / View / Help）の幅。幅を固定するので、ドロップダウンの位置が計算で求まる。
-const MENU_BUTTON_WIDTH: f32 = 52.0;
+const MENU_BUTTON_WIDTH: f32 = 60.0;
 /// メニューバーのボタンの間隔
 const MENU_BUTTON_SPACING: f32 = 2.0;
 /// メニューバーの帯の左右の余白
 const MENU_BAR_PADDING_X: f32 = 4.0;
-/// ドロップダウンの幅
-const DROPDOWN_WIDTH: f32 = 220.0;
+/// ドロップダウンの幅（どちらの言語の項目も、折り返さない幅）
+const DROPDOWN_WIDTH: f32 = 270.0;
 
 const CATEGORIES: [MenuCategory; 3] = [MenuCategory::File, MenuCategory::View, MenuCategory::Help];
 
@@ -347,6 +351,7 @@ pub fn dropdown_left(category: MenuCategory) -> f32 {
 /// メニューバー上部ウィジェットの描画（File/View/Helpボタン）
 pub fn view_menu_bar<'a, Message: 'a + Clone>(
     active_menu: Option<MenuCategory>,
+    lang: Lang,
     on_action: impl Fn(MenuAction) -> Message + 'a + Copy,
 ) -> Element<'a, Message> {
     let palette = crate::ui_style::palette();
@@ -357,7 +362,7 @@ pub fn view_menu_bar<'a, Message: 'a + Clone>(
     for cat in CATEGORIES {
         let is_active = active_menu == Some(cat);
         // 開いているメニューは、括弧ではなくボタンの背景の色で示す
-        let btn = button(text(cat.label()).size(12).center().width(Fill))
+        let btn = button(text(cat.label(lang)).size(12).center().width(Fill))
             .on_press(on_action(MenuAction::ToggleCategory(cat)))
             .width(MENU_BUTTON_WIDTH)
             .padding([3, 0])

@@ -12,6 +12,7 @@ use super::model::*;
 use crate::PaneKind;
 use crate::app::Message;
 use crate::context_menu::ContextMenuAction;
+use crate::i18n::{self, LanguageSetting, Msg, tr};
 use crate::menu_bar::MenuAction;
 use crate::representation_inspector::RepContextMenuAction;
 use crate::structure_tree::TreeContextMenuAction;
@@ -31,6 +32,10 @@ struct ThemeArgs {
 #[derive(Deserialize)]
 struct HighlightArgs {
     style: String,
+}
+#[derive(Deserialize)]
+struct LanguageArgs {
+    language: String,
 }
 #[derive(Deserialize)]
 struct LoopArgs {
@@ -104,6 +109,7 @@ fn menu(action: MenuAction) -> impl Fn() -> Message {
 /// | `view.set_background_color` | `color: [f32; 4]` | `MenuAction::ViewSetBackgroundColor` |
 /// | `view.set_theme` | `theme: "dark" \| "light"` | `MenuAction::ViewSetTheme` |
 /// | `view.set_selection_highlight` | `style: "glow" \| "halo" \| "off"` | `MenuAction::ViewSetSelectionHighlight` |
+/// | `view.set_language` | `language: "auto" \| "en" \| "ja"` | `MenuAction::ViewSetLanguage` |
 /// | `playback.play_pause` `playback.first` `playback.prev` `playback.next` `playback.last` | なし | `Message::PlaybackControl(PlaybackAction::*)` |
 /// | `playback.set_loop` | `mode: "once" \| "repeat" \| "ping_pong"` | `Message::PlaybackControl(PlaybackAction::SetLoopMode)` |
 /// | `camera.toggle_spin` `camera.toggle_rock` `camera.cycle_spin_speed` `camera.zoom_to_selection` | なし | `Message::CameraAction(CameraAction::*)` |
@@ -177,6 +183,12 @@ pub fn register_menu_commands(reg: &mut CommandRegistry) {
         Ok(Message::MenuAction(MenuAction::ViewSetSelectionHighlight(
             style,
         )))
+    });
+    reg.register("view.set_language", |args| {
+        let a: LanguageArgs = parse_args(args)?;
+        let language = LanguageSetting::parse(&a.language)
+            .ok_or_else(|| format!("unknown language '{}'", a.language))?;
+        Ok(Message::MenuAction(MenuAction::ViewSetLanguage(language)))
     });
     {
         use crate::playback::PlaybackAction as P;
@@ -388,16 +400,15 @@ const YELLOW: [f32; 4] = [1.0, 0.85, 0.1, 1.0];
 pub fn register_builtin_menus(menus: &mut MenuRegistry) {
     register_file_menu(menus);
     register_view_menu(menus);
-    menus.contribute_item(
-        location::HELP,
-        90,
-        dropdown_item("Mouse & Keyboard...", "help.controls"),
-    );
-    menus.contribute_item(
-        location::HELP,
-        100,
-        dropdown_item("About YUI...", "help.about"),
-    );
+    menus.contribute(location::HELP, 90, |ctx| {
+        vec![dropdown_item(
+            tr(ctx.lang, Msg::MouseAndKeyboard),
+            "help.controls",
+        )]
+    });
+    menus.contribute(location::HELP, 100, |ctx| {
+        vec![dropdown_item(tr(ctx.lang, Msg::About), "help.about")]
+    });
     register_viewport_context_menu(menus);
     register_tree_context_menu(menus);
     register_representation_context_menu(menus);
@@ -407,31 +418,24 @@ pub fn register_builtin_menus(menus: &mut MenuRegistry) {
 fn register_file_menu(menus: &mut MenuRegistry) {
     use location::FILE;
     menus.contribute(FILE, 100, |ctx| {
-        let export_label = if ctx.has_structure {
-            "Export Structure..."
-        } else {
-            "Export Structure... (No structure)"
+        let t = |msg: Msg| tr(ctx.lang, msg);
+        // 構造が要る項目は、構造がないとき、後ろに理由を付ける
+        let needs_structure = |msg: Msg| {
+            if ctx.has_structure {
+                t(msg).to_string()
+            } else {
+                format!("{} {}", t(msg), t(Msg::NoStructure))
+            }
         };
-        let image_label = if ctx.has_structure {
-            "Export Image (SVG)..."
-        } else {
-            "Export Image (SVG)... (No structure)"
-        };
-        let animation_label = if ctx.has_structure {
-            "Export Animation..."
-        } else {
-            "Export Animation... (No structure)"
-        };
-        let png_label = if ctx.has_structure {
-            "Export Image (PNG)..."
-        } else {
-            "Export Image (PNG)... (No structure)"
-        };
+        let export_label = needs_structure(Msg::ExportStructure);
+        let image_label = needs_structure(Msg::ExportImageSvg);
+        let animation_label = needs_structure(Msg::ExportAnimation);
+        let png_label = needs_structure(Msg::ExportImagePng);
         vec![
-            dropdown_item("New  (Empty AppState)", "file.new"),
-            dropdown_item("Open YAML State...", "file.open"),
-            dropdown_item("Save YAML State", "file.save"),
-            dropdown_item("Save As YAML...", "file.save_as"),
+            dropdown_item(t(Msg::New), "file.new"),
+            dropdown_item(t(Msg::OpenYamlState), "file.open"),
+            dropdown_item(t(Msg::SaveYamlState), "file.save"),
+            dropdown_item(t(Msg::SaveAsYaml), "file.save_as"),
             MenuItem::Command(
                 CommandItem::new(
                     export_label,
@@ -467,10 +471,11 @@ fn register_file_menu(menus: &mut MenuRegistry) {
         ]
     });
     menus.contribute(FILE, 150, |ctx| {
+        let t = |msg: Msg| tr(ctx.lang, msg);
         let open_label = if ctx.has_structure {
-            "Open Trajectory (XYZ)..."
+            t(Msg::OpenTrajectory).to_string()
         } else {
-            "Open Trajectory (XYZ)... (No structure)"
+            format!("{} {}", t(Msg::OpenTrajectory), t(Msg::NoStructure))
         };
         vec![
             MenuItem::Separator,
@@ -484,53 +489,62 @@ fn register_file_menu(menus: &mut MenuRegistry) {
             ),
             MenuItem::Command(
                 CommandItem::new(
-                    "Close Trajectory",
+                    t(Msg::CloseTrajectory),
                     CommandInvocation::plain("file.close_trajectory"),
                     ItemStyle::DROPDOWN,
                 )
                 .enabled(ctx.has_trajectory),
             ),
             MenuItem::Separator,
-            dropdown_item("Open CUBE (Isosurface)...", "file.open_cube"),
+            dropdown_item(t(Msg::OpenCube), "file.open_cube"),
             MenuItem::Command(
                 CommandItem::new(
-                    "Close CUBE",
+                    t(Msg::CloseCube),
                     CommandInvocation::plain("file.close_cube"),
                     ItemStyle::DROPDOWN,
                 )
                 .enabled(ctx.has_cube),
             ),
             MenuItem::Separator,
-            dropdown_item("Open Plot (pytools)...", "file.open_plot"),
+            dropdown_item(t(Msg::OpenPlot), "file.open_plot"),
         ]
     });
-    menus.contribute(FILE, 200, |_| {
+    menus.contribute(FILE, 200, |ctx| {
+        let t = |msg: Msg| tr(ctx.lang, msg);
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         // 設定ファイルの項目はネイティブ版だけ
         let mut items = vec![
             MenuItem::Separator,
-            dropdown_item("New Text File", "file.new_text_file"),
-            dropdown_item("Open Text File...", "file.open_text_file"),
+            dropdown_item(t(Msg::NewTextFile), "file.new_text_file"),
+            dropdown_item(t(Msg::OpenTextFile), "file.open_text_file"),
         ];
         // ブラウザ版の設定は localStorage にあり、ファイルとして開けないため、ネイティブ版だけ
         #[cfg(not(target_arch = "wasm32"))]
-        items.push(dropdown_item("Open Settings File", "file.open_settings"));
-        items.push(dropdown_item("Share Session...", "file.share_session"));
+        items.push(dropdown_item(
+            t(Msg::OpenSettingsFile),
+            "file.open_settings",
+        ));
+        items.push(dropdown_item(t(Msg::ShareSession), "file.share_session"));
         items
     });
-    menus.contribute(FILE, 300, |_| {
-        vec![MenuItem::Separator, dropdown_item("Quit", "file.quit")]
+    menus.contribute(FILE, 300, |ctx| {
+        vec![
+            MenuItem::Separator,
+            dropdown_item(tr(ctx.lang, Msg::Quit), "file.quit"),
+        ]
     });
 }
 
 fn register_view_menu(menus: &mut MenuRegistry) {
     use location::VIEW;
-    menus.contribute_item(
-        VIEW,
-        100,
-        dropdown_item("Reset Camera", "view.reset_camera"),
-    );
-    menus.contribute(VIEW, 200, |_| {
+    menus.contribute(VIEW, 100, |ctx| {
+        vec![dropdown_item(
+            tr(ctx.lang, Msg::ResetCamera),
+            "view.reset_camera",
+        )]
+    });
+    menus.contribute(VIEW, 200, |ctx| {
+        let t = |msg: Msg| tr(ctx.lang, msg);
         let preset = |label: &str, color: [f32; 4]| {
             MenuItem::Command(CommandItem::new(
                 label,
@@ -540,21 +554,25 @@ fn register_view_menu(menus: &mut MenuRegistry) {
         };
         vec![
             MenuItem::Separator,
-            MenuItem::Heading("Background Color:".to_string()),
+            MenuItem::Heading(t(Msg::BackgroundColor).to_string()),
             preset(
-                "  Dark (Default)",
+                t(Msg::BackgroundDark),
                 yui_core::state::DEFAULT_BACKGROUND_COLOR,
             ),
-            preset("  Black", [0.0, 0.0, 0.0, 1.0]),
-            preset("  White", [1.0, 1.0, 1.0, 1.0]),
-            preset("  Light Gray", [0.85, 0.85, 0.85, 1.0]),
+            preset(t(Msg::BackgroundBlack), [0.0, 0.0, 0.0, 1.0]),
+            preset(t(Msg::BackgroundWhite), [1.0, 1.0, 1.0, 1.0]),
+            preset(t(Msg::BackgroundLightGray), [0.85, 0.85, 0.85, 1.0]),
         ]
     });
     menus.contribute(VIEW, 250, |ctx| {
         let theme = |kind: crate::ui_style::ThemeKind| {
+            let name = match kind {
+                crate::ui_style::ThemeKind::Dark => Msg::ThemeDark,
+                crate::ui_style::ThemeKind::Light => Msg::ThemeLight,
+            };
             MenuItem::Command(
                 CommandItem::new(
-                    format!("  {}", kind.label()),
+                    format!("  {}", tr(ctx.lang, name)),
                     CommandInvocation::new("view.set_theme", json!({ "theme": kind.as_str() })),
                     ItemStyle::DROPDOWN,
                 )
@@ -563,17 +581,46 @@ fn register_view_menu(menus: &mut MenuRegistry) {
         };
         vec![
             MenuItem::Separator,
-            MenuItem::Heading("Theme:".to_string()),
+            MenuItem::Heading(tr(ctx.lang, Msg::Theme).to_string()),
             theme(crate::ui_style::ThemeKind::Dark),
             theme(crate::ui_style::ThemeKind::Light),
         ]
     });
-    menus.contribute(VIEW, 260, |ctx| {
-        use crate::selection::HighlightStyle;
-        let style = |s: HighlightStyle| {
+    menus.contribute(VIEW, 255, |ctx| {
+        let language = |name: &str, setting: LanguageSetting| {
             MenuItem::Command(
                 CommandItem::new(
-                    format!("  {}", s.label()),
+                    format!("  {name}"),
+                    CommandInvocation::new(
+                        "view.set_language",
+                        json!({ "language": setting.as_str() }),
+                    ),
+                    ItemStyle::DROPDOWN,
+                )
+                .checked(ctx.language == setting),
+            )
+        };
+        vec![
+            MenuItem::Separator,
+            MenuItem::Heading(tr(ctx.lang, Msg::Language).to_string()),
+            language(tr(ctx.lang, Msg::LanguageAuto), LanguageSetting::Auto),
+            // 言語の名前は、その言語の名前のまま（訳さない）
+            language(i18n::ENGLISH_NAME, LanguageSetting::En),
+            language(i18n::JAPANESE_NAME, LanguageSetting::Ja),
+        ]
+    });
+    menus.contribute(VIEW, 260, |ctx| {
+        use crate::selection::HighlightStyle;
+        let t = |msg: Msg| tr(ctx.lang, msg);
+        let style = |s: HighlightStyle| {
+            let name = match s {
+                HighlightStyle::Glow => Msg::HighlightGlow,
+                HighlightStyle::Halo => Msg::HighlightHalo,
+                HighlightStyle::Off => Msg::HighlightOff,
+            };
+            MenuItem::Command(
+                CommandItem::new(
+                    format!("  {}", t(name)),
                     CommandInvocation::new(
                         "view.set_selection_highlight",
                         json!({ "style": s.as_str() }),
@@ -595,15 +642,12 @@ fn register_view_menu(menus: &mut MenuRegistry) {
         };
         vec![
             MenuItem::Separator,
-            MenuItem::Heading("Selection Highlight:".to_string()),
+            MenuItem::Heading(t(Msg::SelectionHighlight).to_string()),
             style(HighlightStyle::Glow),
             style(HighlightStyle::Halo),
             style(HighlightStyle::Off),
-            selection_item("Clear Selection", "selection.clear"),
-            selection_item(
-                "Save Selection as Named Selection",
-                "selection.save_as_named",
-            ),
+            selection_item(t(Msg::ClearSelection), "selection.clear"),
+            selection_item(t(Msg::SaveSelectionAsNamed), "selection.save_as_named"),
         ]
     });
     menus.contribute(VIEW, 270, |ctx| {
@@ -615,18 +659,24 @@ fn register_view_menu(menus: &mut MenuRegistry) {
         };
         // ループの方法は、押すたびに次の方法へ切り替える（メニューを長くしないため）
         let next_loop = ctx.loop_mode.next();
+        let t = |msg: Msg| tr(ctx.lang, msg);
+        let loop_name = match ctx.loop_mode {
+            crate::playback::LoopMode::Once => Msg::LoopOnce,
+            crate::playback::LoopMode::Repeat => Msg::LoopRepeat,
+            crate::playback::LoopMode::PingPong => Msg::LoopPingPong,
+        };
         vec![
             MenuItem::Separator,
-            MenuItem::Heading("Playback:".to_string()),
+            MenuItem::Heading(t(Msg::Playback).to_string()),
             command(
-                if ctx.playing { "Pause" } else { "Play" },
+                t(if ctx.playing { Msg::Pause } else { Msg::Play }),
                 "playback.play_pause",
             ),
-            command("Previous Frame", "playback.prev"),
-            command("Next Frame", "playback.next"),
+            command(t(Msg::PreviousFrame), "playback.prev"),
+            command(t(Msg::NextFrame), "playback.next"),
             MenuItem::Command(
                 CommandItem::new(
-                    format!("Loop: {}", ctx.loop_mode.label()),
+                    format!("{} {}", t(Msg::Loop), t(loop_name)),
                     CommandInvocation::new(
                         "playback.set_loop",
                         json!({ "mode": next_loop.as_str() }),
@@ -644,26 +694,27 @@ fn register_view_menu(menus: &mut MenuRegistry) {
                     .checked(on),
             )
         };
+        let t = |msg: Msg| tr(ctx.lang, msg);
         vec![
             MenuItem::Separator,
-            MenuItem::Heading("Camera:".to_string()),
+            MenuItem::Heading(t(Msg::Camera).to_string()),
             MenuItem::Command(
                 CommandItem::new(
-                    "Zoom to Selection",
+                    t(Msg::ZoomToSelection),
                     CommandInvocation::plain("camera.zoom_to_selection"),
                     ItemStyle::DROPDOWN,
                 )
                 .enabled(ctx.has_selection),
             ),
-            toggle("Spin", "camera.toggle_spin", ctx.spinning),
-            toggle("Rock", "camera.toggle_rock", ctx.rocking),
+            toggle(t(Msg::Spin), "camera.toggle_spin", ctx.spinning),
+            toggle(t(Msg::Rock), "camera.toggle_rock", ctx.rocking),
             MenuItem::Command(CommandItem::new(
-                format!("Spin Speed: {} deg/s", ctx.spin_speed),
+                i18n::spin_speed_label(ctx.lang, ctx.spin_speed),
                 CommandInvocation::plain("camera.cycle_spin_speed"),
                 ItemStyle::DROPDOWN,
             )),
             MenuItem::Command(CommandItem::new(
-                "Play Motion...",
+                t(Msg::PlayMotion),
                 CommandInvocation::plain("camera.play_motion"),
                 ItemStyle::DROPDOWN,
             )),
@@ -690,32 +741,36 @@ fn register_view_menu(menus: &mut MenuRegistry) {
                 .checked(on),
             )
         };
+        let t = |msg: Msg| tr(ctx.lang, msg);
         let mut items = vec![
             MenuItem::Separator,
-            pane("Explorer / Playbook (Left)", PaneKind::Left, ctx.show_left),
-            pane("Inspector (Right)", PaneKind::Right, ctx.show_right),
-            pane(
-                "Bottom Panels (Terminal / Logs)",
-                PaneKind::Bottom,
-                ctx.show_bottom,
-            ),
+            pane(t(Msg::PaneLeft), PaneKind::Left, ctx.show_left),
+            pane(t(Msg::PaneRight), PaneKind::Right, ctx.show_right),
+            pane(t(Msg::PaneBottom), PaneKind::Bottom, ctx.show_bottom),
             toggle(
-                "Split Editor Right",
+                t(Msg::SplitEditorRight),
                 "view.toggle_editor_split",
                 ctx.editor_split,
             ),
             toggle(
-                "Link Viewport Cameras",
+                t(Msg::LinkViewportCameras),
                 "view.toggle_camera_link",
                 ctx.camera_link,
             ),
         ];
         #[cfg(not(target_arch = "wasm32"))]
-        items.push(dropdown_item("Stereo View (SBS)", "view.stereo_view"));
+        items.push(dropdown_item(t(Msg::StereoView), "view.stereo_view"));
         items.push(MenuItem::Separator);
         items.extend(crate::pane_view::PlotKind::ALL.map(|kind| {
+            use crate::pane_view::PlotKind;
+            let name = match kind {
+                PlotKind::AtomPositions => t(Msg::PlotAtomPositions),
+                PlotKind::Ramachandran => t(Msg::RamachandranPlot),
+                // View メニューには出さない（`ALL` にない）
+                PlotKind::Pytools => kind.label(),
+            };
             MenuItem::Command(CommandItem::new(
-                kind.label(),
+                name,
                 CommandInvocation::new("view.open_plot", json!({ "kind": kind.as_str() })),
                 ItemStyle::DROPDOWN,
             ))
@@ -1207,6 +1262,11 @@ mod tests {
             "✓   Dark",
             "    Light",
             "---",
+            "# Language:",
+            "✓   Auto",
+            "    English",
+            "    日本語",
+            "---",
             "# Selection Highlight:",
             "✓   Glow",
             "    Halo",
@@ -1238,6 +1298,67 @@ mod tests {
         }
         expected.extend(["---", "Plot: Atom Positions", "Ramachandran Plot"]);
         assert_eq!(describe(&menus.build(location::VIEW, &ctx)), expected);
+    }
+
+    /// ひらがな・カタカナ・漢字を含むか
+    fn has_japanese(text: &str) -> bool {
+        text.chars()
+            .any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}'))
+    }
+
+    #[test]
+    fn test_japanese_menus_leave_no_english_item() {
+        let (mut commands, mut menus) = registries();
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::plugin_list::register(&mut commands, &mut menus);
+        #[cfg(target_arch = "wasm32")]
+        let _ = (&mut commands, &mut menus);
+        use crate::playback::LoopMode;
+        // 表示名が状態で変わる項目は、両方の状態を調べる
+        for (has_structure, playing, loop_mode) in [
+            (false, false, LoopMode::Once),
+            (true, true, LoopMode::Repeat),
+            (true, false, LoopMode::PingPong),
+        ] {
+            let ctx = MenuContext {
+                lang: crate::i18n::Lang::Ja,
+                has_structure,
+                playing,
+                loop_mode,
+                ..all_shown()
+            };
+            for loc in [location::FILE, location::VIEW, location::HELP] {
+                for item in menus.build(loc, &ctx) {
+                    let label = match &item {
+                        MenuItem::Command(c) => c.label.trim(),
+                        MenuItem::Heading(h) => h.as_str(),
+                        MenuItem::Separator => continue,
+                        other => panic!("unexpected item: {other:?}"),
+                    };
+                    // "English" は、言語の名前なので訳さない
+                    assert!(
+                        label == crate::i18n::ENGLISH_NAME || has_japanese(label),
+                        "{loc}: not translated: {label}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_language_command_resolves_and_rejects_bad_values() {
+        let (commands, _) = registries();
+        let run = |args| commands.resolve(&CommandInvocation::new("view.set_language", args));
+        for (name, want) in [("auto", "Auto"), ("en", "En"), ("ja", "Ja")] {
+            let msg = run(json!({ "language": name })).expect("known language");
+            assert_eq!(
+                format!("{msg:?}"),
+                format!("MenuAction(ViewSetLanguage({want}))")
+            );
+        }
+        assert!(run(json!({ "language": "fr" })).is_err());
+        assert!(run(json!({ "language": 1 })).is_err());
+        assert!(run(json!({})).is_err());
     }
 
     #[test]
@@ -1378,6 +1499,9 @@ mod tests {
             ),
             ("  Dark", m("ViewSetTheme(Dark)")),
             ("  Light", m("ViewSetTheme(Light)")),
+            ("  Auto", m("ViewSetLanguage(Auto)")),
+            ("  English", m("ViewSetLanguage(En)")),
+            ("  日本語", m("ViewSetLanguage(Ja)")),
             ("  Glow", m("ViewSetSelectionHighlight(Glow)")),
             ("  Halo", m("ViewSetSelectionHighlight(Halo)")),
             ("  Off", m("ViewSetSelectionHighlight(Off)")),

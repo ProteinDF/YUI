@@ -62,6 +62,18 @@ fn menu_location(category: MenuCategory) -> &'static str {
     }
 }
 
+/// 選んだ画面の言語を保存する先
+#[derive(Debug)]
+pub(super) enum LanguageStore {
+    /// 利用者ごとの設定
+    User,
+    /// 保存しない（テストの既定。本物の設定に書かないため）
+    Discard,
+    /// 指定したファイル（テスト用）
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    File(PathBuf),
+}
+
 /// ライブ Stereo View の状態（`Some` の間が Stereo View）
 #[derive(Debug, Clone)]
 pub(super) struct StereoViewState {
@@ -124,6 +136,16 @@ pub struct Yui {
     pub(super) camera_link: bool,
     /// UI のテーマ（利用者ごとの設定。ワークスペースには入れない）
     pub(super) theme: crate::ui_style::ThemeKind,
+    /// 画面の言語の設定（利用者ごとの設定）
+    pub(super) language: crate::i18n::LanguageSetting,
+    /// 実際に使っている言語
+    pub(super) lang: crate::i18n::Lang,
+    /// 判定した OS の言語（まだ判定していなければ `None`）
+    pub(super) os_lang: Option<crate::i18n::Lang>,
+    /// OS の言語を判定する関数
+    pub(super) detect_os_lang: fn() -> crate::i18n::Lang,
+    /// 選んだ言語を保存する先
+    pub(super) language_store: LanguageStore,
     /// 今選ばれている原子（利用者ごとのもの。ワークスペースにも協調編集にも入れない）
     pub(super) selection: std::collections::BTreeSet<u32>,
     /// 再生の状態（利用者ごとのもの。ワークスペースにも協調編集にも入れない）
@@ -284,6 +306,9 @@ impl Default for Yui {
         #[cfg(not(target_arch = "wasm32"))]
         crate::plugin_list::register(&mut commands, &mut menus);
 
+        // `main` が記録していなければ（テスト）、英語
+        let language = crate::user_settings::startup_language();
+
         Self {
             panes: pane_grid::State::with_configuration(config),
             pane_views: default_pane_views(),
@@ -320,6 +345,15 @@ impl Default for Yui {
             secondary_camera: None,
             camera_link: false,
             theme: crate::user_settings::startup_theme(),
+            language: language.setting,
+            lang: language.lang,
+            os_lang: language.os_lang,
+            detect_os_lang: language.detect_os_lang,
+            language_store: if cfg!(test) {
+                LanguageStore::Discard
+            } else {
+                LanguageStore::User
+            },
             selection: std::collections::BTreeSet::new(),
             playback: crate::playback::Playback::default(),
             trajectory: None,
@@ -923,6 +957,8 @@ impl Yui {
     /// メニューを組み立てるための、アプリの状態（項目の「押せるか」「チェック状態」の元）
     fn menu_context(&self, target: Option<menu::MenuTarget>) -> menu::MenuContext {
         menu::MenuContext {
+            lang: self.lang,
+            language: self.language,
             show_left: self.show_left,
             show_right: self.show_right,
             show_bottom: self.show_bottom,
@@ -2024,7 +2060,8 @@ impl Yui {
         .on_resize(10, Message::PaneResized)
         .on_drag(Message::PaneDragged);
 
-        let menu_bar_elem = menu_bar::view_menu_bar(self.active_menu, Message::MenuAction);
+        let menu_bar_elem =
+            menu_bar::view_menu_bar(self.active_menu, self.lang, Message::MenuAction);
 
         let mut layers = Vec::new();
         layers.push(container(grid).width(Fill).height(Fill).into());
