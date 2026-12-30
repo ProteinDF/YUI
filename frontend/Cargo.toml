@@ -20,6 +20,8 @@ reqwest = { version = "0.12", default-features = false }
 rfd = "0.17"
 # PNG の書き出し（File → Export Image (PNG)...）
 png = "0.17"
+# 画面の言語を「auto」にしたときの、OS の言語（`i18n.rs`）
+sys-locale = "0.3.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # standalone の端末（同じマシンのシェル）。backend と同じ PTY の処理（`pty/`）
@@ -42,9 +44,13 @@ console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = ["console", "History", "Location", "Storage", "Window"] }
 gloo-net = { version = "0.6", default-features = false, features = ["websocket"] }
 wasm-bindgen-futures = "0.4"
+# ブラウザの言語（`navigator.languages`）を読むには `js` が必要
+sys-locale = { version = "0.3.2", features = ["js"] }
 
 [dev-dependencies]
 iced_test = "0.14"
+# 同梱のフォントに、日本語の訳の文字があることを確かめる（i18n.rs のテスト）
+ttf-parser = "0.25"
 # WGSL シェーダーを GPU なしで構文・型の検査にかける（viewport/pipeline.rs のテスト）
 naga = { version = "27", features = ["wgsl-in"] }
 # proteindf-bridge release tag containing §3.14 (AtomGroup::setup()) and mmCIF export.

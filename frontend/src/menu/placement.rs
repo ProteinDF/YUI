@@ -223,7 +223,7 @@ mod tests {
         use crate::menu::{builtin_items, location};
         let view = builtin_items(location::VIEW, None);
         let h = estimate_height(&view, Surface::Dropdown);
-        assert!(h > 150.0 && h < 1000.0, "view menu height {h}");
+        assert!(h > 150.0 && h < 1200.0, "view menu height {h}");
         assert!(estimate_height(&view[..2], Surface::Dropdown) < h);
         assert_eq!(estimate_height(&[], Surface::Card), 20.0);
     }

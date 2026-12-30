@@ -718,6 +718,271 @@ fn test_view_menu_commands_work_by_clicking() {
     assert!(!app.is_spinning(), "Spin stops");
 }
 
+/// 実際の画面と同じフォントの設定（日本語の文字の幅が、実際と同じになる）
+fn real_font_settings() -> iced::Settings {
+    iced::Settings {
+        fonts: vec![
+            include_bytes!("../../assets/NotoSansJP.ttf")
+                .as_slice()
+                .into(),
+        ],
+        default_font: iced::Font::with_name(crate::fonts::UI_FONT_NAME),
+        ..iced::Settings::default()
+    }
+}
+
+/// 画面の文字と、その大きさ（`bounds`）、見えている範囲（`visible_bounds`）を集める
+fn texts(
+    ui: &mut iced_test::Simulator<'_, Message>,
+) -> Vec<(String, iced::Rectangle, Option<iced::Rectangle>)> {
+    let mut found = Vec::new();
+    // 何も選ばない選び方で、画面の文字をすべて見る
+    let _ = ui.find(|candidate: iced_test::selector::Candidate<'_>| {
+        if let iced_test::selector::Candidate::Text {
+            content,
+            bounds,
+            visible_bounds,
+            ..
+        } = candidate
+        {
+            found.push((content.to_string(), bounds, visible_bounds));
+        }
+        None::<()>
+    });
+    found
+}
+
+#[test]
+fn test_every_menu_item_fits_in_one_line_in_both_languages() {
+    use crate::i18n::Lang;
+    use crate::menu::MenuItem;
+    for lang in [Lang::En, Lang::Ja] {
+        // 構造がないときは、理由が付いて表示名が長くなる
+        for mut app in [Yui::default(), app_with_structure()] {
+            app.lang = lang;
+            for category in [MenuCategory::File, MenuCategory::View, MenuCategory::Help] {
+                app.active_menu = Some(category);
+                let items = app
+                    .menus
+                    .build(menu_location(category), &app.menu_context(None));
+                let _gpu = crate::test_gpu::lock();
+                let mut ui = iced_test::Simulator::with_size(
+                    real_font_settings(),
+                    app.window_size,
+                    app.view(),
+                );
+                let found = texts(&mut ui);
+                let mut labels = vec![(category.label(lang).to_string(), 12.0)];
+                for item in &items {
+                    match item {
+                        MenuItem::Command(c) => {
+                            labels.push((c.display_label(), f32::from(c.style.size)));
+                        }
+                        MenuItem::Heading(h) => labels.push((h.clone(), 11.0)),
+                        _ => {}
+                    }
+                }
+                for (label, size) in labels {
+                    let heights: Vec<f32> = found
+                        .iter()
+                        .filter(|t| t.0 == label)
+                        .map(|t| t.1.height)
+                        .collect();
+                    assert!(!heights.is_empty(), "'{label}' is on the screen");
+                    // 行の高さは、文字の大きさの 1.3 倍。折り返すと 2 倍になる
+                    assert!(
+                        heights.iter().all(|h| *h < size * 1.3 + 0.5),
+                        "'{label}' wraps: {heights:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_the_view_menu_scrolls_to_its_last_item_at_the_default_size() {
+    use crate::i18n::Lang;
+    use crate::menu::MenuItem;
+    /// `label` の文字の全体が見えているか
+    fn fully_visible(ui: &mut iced_test::Simulator<'_, Message>, label: &str) -> bool {
+        texts(ui)
+            .iter()
+            .any(|t| t.0 == label && t.2.is_some_and(|v| v.height >= t.1.height - 0.5))
+    }
+    for lang in [Lang::En, Lang::Ja] {
+        let mut app = app_with_structure();
+        app.lang = lang;
+        app.active_menu = Some(MenuCategory::View);
+        let last = app
+            .menus
+            .build(menu::location::VIEW, &app.menu_context(None))
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MenuItem::Command(c) => Some(c.display_label()),
+                _ => None,
+            })
+            .expect("the View menu has items");
+        let _gpu = crate::test_gpu::lock();
+        let mut ui =
+            iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+        assert!(!fully_visible(&mut ui, &last), "{last}: needs scrolling");
+        // メニューの上で、ホイールを下へ回す
+        ui.point_at(iced::Point::new(
+            menu_bar::dropdown_left(MenuCategory::View) + 100.0,
+            300.0,
+        ));
+        let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -5000.0 },
+        })]);
+        assert!(fully_visible(&mut ui, &last), "{last}: can be reached");
+    }
+}
+
+#[test]
+fn test_view_set_language_switches_the_menu_and_saves_it() {
+    use crate::i18n::{Lang, LanguageSetting};
+    use crate::menu::CommandInvocation;
+    let dir = std::env::temp_dir().join(format!("yui-language-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the test folder");
+    let path = dir.join("settings.yaml");
+    std::fs::write(
+        &path,
+        "# mine\ntheme: light\nui:\n  tab_style: filled  # keep\n",
+    )
+    .expect("write the settings");
+
+    let mut app = Yui {
+        language_store: LanguageStore::File(path.clone()),
+        ..Yui::default()
+    };
+    // 既定は英語（OS の言語は読まない）
+    assert_eq!(
+        (app.language, app.lang, app.os_lang),
+        (LanguageSetting::Auto, Lang::En, None)
+    );
+    assert!(visible(&app, "File"));
+
+    // View → Language の「日本語」を押すと、再起動なしで変わる
+    assert!(click(&mut app, "View"));
+    assert!(visible(&app, "✓   Auto"));
+    assert!(click(&mut app, "    日本語"));
+    assert_eq!((app.language, app.lang), (LanguageSetting::Ja, Lang::Ja));
+    assert!(app.active_menu.is_none());
+    assert!(!visible(&app, "File"));
+    assert!(click(&mut app, "表示"));
+    for text in [
+        "ファイル",
+        "ヘルプ",
+        "言語:",
+        "✓   日本語",
+        "視点をリセット",
+    ] {
+        assert!(visible(&app, text), "{text}");
+    }
+
+    // 次の読み込みで保たれる。コメントと他の項目は残る
+    let saved = std::fs::read_to_string(&path).expect("read the settings");
+    let loaded = crate::user_settings::parse_settings(&saved, "s", &|_| true);
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert_eq!(loaded.settings.language, LanguageSetting::Ja);
+    assert_eq!(loaded.settings.theme, crate::ui_style::ThemeKind::Light);
+    assert_eq!(
+        loaded.settings.ui.tab_style,
+        crate::ui_style::TabStyle::Filled
+    );
+    assert!(
+        saved.contains("# mine") && saved.contains("# keep"),
+        "{saved}"
+    );
+
+    let set = |app: &mut Yui, name: &str| {
+        let _ = app.update(Message::RunCommand(CommandInvocation::new(
+            "view.set_language",
+            serde_json::json!({ "language": name }),
+        )));
+    };
+    // 不正な値はエラーで、何も変えない
+    set(&mut app, "fr");
+    let status = app.status_message.as_ref().expect("a warning is shown");
+    assert_eq!(status.level, crate::status_bar::StatusLevel::Warning);
+    assert_eq!((app.language, app.lang), (LanguageSetting::Ja, Lang::Ja));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+
+    set(&mut app, "en");
+    assert_eq!((app.language, app.lang), (LanguageSetting::En, Lang::En));
+    // Auto は、起動時に判定した OS の言語を使う
+    app.os_lang = Some(Lang::Ja);
+    set(&mut app, "auto");
+    assert_eq!((app.language, app.lang), (LanguageSetting::Auto, Lang::Ja));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("language: auto"), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `app` の画面を、`dir/name.png` に書く
+fn menu_picture(app: &Yui, dir: &std::path::Path, name: &str) {
+    let _gpu = crate::test_gpu::lock();
+    let mut ui = iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+    let snapshot = ui.snapshot(&app.theme()).expect("draw the screen");
+    // 描画器の名前がファイル名に付くので、作業用のフォルダに書いてから、名前を変える
+    let work = dir.join(format!(".{name}"));
+    let _ = std::fs::remove_dir_all(&work);
+    snapshot
+        .matches_image(work.join(name))
+        .expect("write the picture");
+    let written = std::fs::read_dir(&work)
+        .expect("read the work folder")
+        .next()
+        .expect("a picture")
+        .expect("a folder entry")
+        .path();
+    std::fs::rename(written, dir.join(format!("{name}.png"))).expect("rename the picture");
+    let _ = std::fs::remove_dir_all(&work);
+    // テーマはグローバルなので、ほかのテストのために、ロックを持っている間に戻す
+    crate::ui_style::set_theme(crate::ui_style::ThemeKind::Dark);
+}
+
+/// File / View / Help を開いた画面を、言語とテーマごとに書く（`YUI_UI_SHOTS_DIR` があるときだけ）
+#[test]
+fn test_menu_pictures_in_both_languages_and_themes() {
+    use crate::i18n::{Lang, LanguageSetting};
+    use crate::ui_style::ThemeKind;
+    let Ok(dir) = std::env::var("YUI_UI_SHOTS_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).expect("create the picture folder");
+    let mut app = app_with_structure();
+    for (category, menu_name) in [
+        (MenuCategory::File, "file"),
+        (MenuCategory::View, "view"),
+        (MenuCategory::Help, "help"),
+    ] {
+        for (lang, setting, lang_name) in [
+            (Lang::En, LanguageSetting::En, "en"),
+            (Lang::Ja, LanguageSetting::Ja, "ja"),
+        ] {
+            for (theme, theme_name) in [(ThemeKind::Dark, "dark"), (ThemeKind::Light, "light")] {
+                app.active_menu = Some(category);
+                app.lang = lang;
+                app.language = setting;
+                app.theme = theme;
+                app.window_size = iced::Size::new(1024.0, 768.0);
+                let name = format!("menu-{menu_name}-{lang_name}-{theme_name}");
+                menu_picture(&app, &dir, &name);
+                // View は 768 の高さに収まらないので、全体が分かる高い画面も書く
+                if category == MenuCategory::View {
+                    app.window_size = iced::Size::new(1024.0, 1400.0);
+                    menu_picture(&app, &dir, &format!("{name}-tall"));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn test_every_pane_tab_can_be_clicked_at_the_default_window_size() {
     // 左のペインが細くても、タブが折り返して、すべて押せる（以前は「Project」が隠れて押せなかった）

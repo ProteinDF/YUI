@@ -999,6 +999,36 @@ impl Yui {
                     )),
                 });
             }
+            MenuAction::ViewSetLanguage(setting) => {
+                use crate::i18n::LanguageSetting;
+                self.active_menu = None;
+                self.language = setting;
+                self.lang = match setting {
+                    // OS の言語は、まだ判定していないときだけ判定する
+                    LanguageSetting::Auto => *self.os_lang.get_or_insert_with(self.detect_os_lang),
+                    other => other.resolve(),
+                };
+                let name = match setting {
+                    LanguageSetting::Auto => "Auto",
+                    LanguageSetting::En => "English",
+                    LanguageSetting::Ja => "Japanese",
+                };
+                // 選んだ言語を利用者ごとの設定に残す。保存できなくても、このまま使い続ける
+                let saved = match &self.language_store {
+                    super::LanguageStore::User => crate::user_settings::save_language(setting),
+                    super::LanguageStore::Discard => Ok(()),
+                    #[cfg(all(test, not(target_arch = "wasm32")))]
+                    super::LanguageStore::File(path) => {
+                        crate::user_settings::save_language_at(path, setting)
+                    }
+                };
+                self.status_message = Some(match saved {
+                    Ok(()) => StatusMessage::info(format!("Language: {name}")),
+                    Err(e) => StatusMessage::warning(format!(
+                        "Language: {name} (could not save the setting: {e})"
+                    )),
+                });
+            }
             MenuAction::ViewToggleCameraLink => {
                 self.active_menu = None;
                 self.toggle_camera_link();
