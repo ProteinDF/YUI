@@ -1462,7 +1462,7 @@ impl Yui {
                     format!("{stem}.svg")
                 });
                 Task::perform(
-                    crate::svg_export::save_svg_file(suggested_name, svg),
+                    crate::svg_export::save_svg_file(self.lang, suggested_name, svg),
                     Message::ImageExported,
                 )
             }
@@ -1597,6 +1597,7 @@ impl Yui {
                 ));
                 Task::perform(
                     crate::png_export::export_png_file(
+                        self.lang,
                         suggested_name,
                         input,
                         width,
@@ -1897,6 +1898,7 @@ impl Yui {
                         crate::cube_view::view_cube_card(
                             cube,
                             &self.state.cube_view,
+                            self.lang,
                             Message::CubeAction,
                         ),
                         inspector
@@ -2163,6 +2165,7 @@ impl Yui {
         {
             layers.push(dim_modal(text_editor_pane::view_close_dialog(
                 &doc.file_name,
+                self.lang,
                 Message::CloseDialogChoice,
             )));
         }
@@ -2170,6 +2173,7 @@ impl Yui {
         if self.quit_dialog {
             layers.push(dim_modal(text_editor_pane::view_quit_dialog(
                 &self.unsaved_file_names(),
+                self.lang,
                 Message::QuitDialogChoice,
             )));
         }
@@ -2177,6 +2181,7 @@ impl Yui {
         if self.svg_dialog {
             layers.push(dim_modal(crate::svg_export::view_svg_dialog(
                 self.svg_options,
+                self.lang,
                 Message::SvgDialog,
             )));
         }
@@ -2185,6 +2190,7 @@ impl Yui {
             layers.push(dim_modal(crate::share_dialog::view_share_dialog(
                 share,
                 &self.backend_http_base(),
+                self.lang,
                 Message::Share,
             )));
         }
@@ -2192,6 +2198,7 @@ impl Yui {
         if self.png_dialog {
             layers.push(dim_modal(crate::png_export::view_png_dialog(
                 self.png_options,
+                self.lang,
                 Message::PngDialog,
             )));
         }
@@ -2201,14 +2208,16 @@ impl Yui {
                 self.movie_options,
                 self.frame_count(),
                 &self.movie_motion,
+                self.lang,
                 Message::MovieDialog,
             )));
         }
 
         if self.show_about {
-            layers.push(menu_bar::view_about_modal(Message::MenuAction(
-                MenuAction::CloseAbout,
-            )));
+            layers.push(menu_bar::view_about_modal(
+                self.lang,
+                Message::MenuAction(MenuAction::CloseAbout),
+            ));
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -2217,6 +2226,7 @@ impl Yui {
                 &self.plugin_rows,
                 crate::plugins::plugins_dir().as_deref(),
                 self.plugin_notice.as_deref(),
+                self.lang,
                 Message::PluginLogOpen,
                 Message::PluginsDialogClose,
                 Message::PluginToggled,
@@ -2224,9 +2234,10 @@ impl Yui {
         }
 
         if self.show_controls {
-            layers.push(menu_bar::view_controls_modal(Message::MenuAction(
-                MenuAction::CloseControls,
-            )));
+            layers.push(menu_bar::view_controls_modal(
+                self.lang,
+                Message::MenuAction(MenuAction::CloseControls),
+            ));
         }
 
         let main_stack = iced::widget::stack(layers).width(Fill).height(Fill);
@@ -2239,20 +2250,21 @@ impl Yui {
                 .and_then(|f| f.to_str())
                 .unwrap_or(path.as_str());
 
-            let prompt_text = text(format!("Open '{filename}' with:")).size(13);
+            let prompt_text =
+                text(crate::i18n::open_with_prompt_label(self.lang, filename)).size(13);
             let mut btn_row = iced::widget::row![prompt_text]
                 .spacing(8)
                 .align_y(iced::Alignment::Center);
 
             for handler in candidates {
-                let label = handler.label();
+                let label = handler.label(self.lang);
                 let btn = iced::widget::button(text(label).size(12))
                     .on_press(Message::OpenHandlerChosen(*handler))
                     .padding([2, 8]);
                 btn_row = btn_row.push(btn);
             }
             btn_row = btn_row.push(
-                iced::widget::button(text("Cancel").size(12))
+                iced::widget::button(text(tr(self.lang, Msg::Cancel)).size(12))
                     .on_press(Message::OpenHandlerCancelled)
                     .padding([2, 8]),
             );
@@ -2269,13 +2281,13 @@ impl Yui {
         }
 
         if let Some(job) = &self.movie {
-            let progress = text(format!(
-                "Exporting the animation: {}/{} frames",
+            let progress = text(crate::i18n::movie_progress_label(
+                self.lang,
                 job.next.min(job.total),
-                job.total
+                job.total,
             ))
             .size(13);
-            let cancel = iced::widget::button(text("Cancel").size(12))
+            let cancel = iced::widget::button(text(tr(self.lang, Msg::Cancel)).size(12))
                 .on_press(Message::MovieCancel)
                 .padding([2, 8]);
             let bar = container(

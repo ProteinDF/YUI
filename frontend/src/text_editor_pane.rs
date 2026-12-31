@@ -12,7 +12,7 @@ use iced::{Element, Fill, Size, Task};
 use serde::{Deserialize, Serialize};
 
 use crate::fonts;
-use crate::i18n::{Lang, Msg, tr};
+use crate::i18n::{self, Lang, Msg, tr};
 
 /// エディタにスクロールバーを出すか（設定の `editor.scrollbar`。起動時に 1 回だけ決める）
 static SCROLLBAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -519,6 +519,7 @@ fn view_unsaved_card<'a, Message: Clone + 'a>(
     heading: String,
     detail: String,
     save_label: &'static str,
+    lang: Lang,
     on_choice: impl Fn(CloseChoice) -> Message + 'a,
 ) -> Element<'a, Message> {
     let card = container(
@@ -530,11 +531,11 @@ fn view_unsaved_card<'a, Message: Clone + 'a>(
                     .padding([4, 12])
                     .style(crate::ui_style::accent_button)
                     .on_press(on_choice(CloseChoice::Save)),
-                button(text("Don't Save").size(12))
+                button(text(tr(lang, Msg::DontSave)).size(12))
                     .padding([4, 12])
                     .style(crate::ui_style::secondary_button)
                     .on_press(on_choice(CloseChoice::DontSave)),
-                button(text("Cancel").size(12))
+                button(text(tr(lang, Msg::Cancel)).size(12))
                     .padding([4, 12])
                     .style(crate::ui_style::secondary_button)
                     .on_press(on_choice(CloseChoice::Cancel)),
@@ -552,12 +553,14 @@ fn view_unsaved_card<'a, Message: Clone + 'a>(
 /// 未保存のファイルを閉じるときの確認のカード
 pub fn view_close_dialog<'a, Message: Clone + 'a>(
     file_name: &str,
+    lang: Lang,
     on_choice: impl Fn(CloseChoice) -> Message + 'a,
 ) -> Element<'a, Message> {
     view_unsaved_card(
-        format!("Do you want to save the changes to '{file_name}'?"),
-        "Your changes will be lost if you don't save them.".to_string(),
-        "Save",
+        i18n::close_confirm_label(lang, file_name),
+        tr(lang, Msg::UnsavedDetail).to_string(),
+        tr(lang, Msg::Save),
+        lang,
         on_choice,
     )
 }
@@ -566,37 +569,44 @@ pub fn view_close_dialog<'a, Message: Clone + 'a>(
 const QUIT_DIALOG_MAX_NAMES: usize = 8;
 
 /// 終了するときの確認の文（未保存のファイルの名前を並べる。多いときは省略する）
-pub fn quit_dialog_detail(names: &[String]) -> String {
+pub fn quit_dialog_detail(names: &[String], lang: Lang) -> String {
     let mut lines: Vec<String> = names
         .iter()
         .take(QUIT_DIALOG_MAX_NAMES)
         .map(|n| format!("  • {n}"))
         .collect();
     if names.len() > QUIT_DIALOG_MAX_NAMES {
-        lines.push(format!(
-            "  …and {} more",
-            names.len() - QUIT_DIALOG_MAX_NAMES
+        lines.push(i18n::more_files_label(
+            lang,
+            names.len() - QUIT_DIALOG_MAX_NAMES,
         ));
     }
-    lines.push("Your changes will be lost if you don't save them.".to_string());
+    lines.push(tr(lang, Msg::UnsavedDetail).to_string());
     lines.join("\n")
 }
 
 /// 終了するときの、未保存のファイルの確認のカード
 pub fn view_quit_dialog<'a, Message: Clone + 'a>(
     names: &[String],
+    lang: Lang,
     on_choice: impl Fn(CloseChoice) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let heading = if names.len() == 1 {
-        "1 file has unsaved changes. Save before quitting?".to_string()
-    } else {
-        format!(
-            "{} files have unsaved changes. Save before quitting?",
-            names.len()
-        )
-    };
-    let save_label = if names.len() == 1 { "Save" } else { "Save All" };
-    view_unsaved_card(heading, quit_dialog_detail(names), save_label, on_choice)
+    let heading = i18n::quit_confirm_label(lang, names.len());
+    let save_label = tr(
+        lang,
+        if names.len() == 1 {
+            Msg::Save
+        } else {
+            Msg::SaveAll
+        },
+    );
+    view_unsaved_card(
+        heading,
+        quit_dialog_detail(names, lang),
+        save_label,
+        lang,
+        on_choice,
+    )
 }
 
 #[cfg(test)]

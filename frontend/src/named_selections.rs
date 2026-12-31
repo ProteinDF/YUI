@@ -201,7 +201,7 @@ fn view_selection_card<'a, Message: Clone + 'a>(
 }
 
 /// セレクタの要約ラベルを生成
-fn format_selector_summary(selector: &Selector, lang: Lang) -> String {
+pub(crate) fn format_selector_summary(selector: &Selector, lang: Lang) -> String {
     // 「見出し: 値」の形にする
     let labeled = |msg: Msg, value: String| format!("{}: {value}", tr(lang, msg));
     match selector {

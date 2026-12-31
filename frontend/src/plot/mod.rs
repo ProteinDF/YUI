@@ -278,6 +278,9 @@ fn label(
         size: Pixels(TEXT_SIZE),
         align_x: align_x.into(),
         align_y,
+        // 日本語の凡例や軸の名前が出るように、同梱の UI フォントで描く（canvas の既定は OS のフォント）
+        font: crate::fonts::cjk_font(),
+        shaping: iced::advanced::text::Shaping::Advanced,
         ..Text::default()
     }
 }

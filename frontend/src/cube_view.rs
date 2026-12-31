@@ -9,6 +9,7 @@ use std::sync::Arc;
 use iced::widget::{Space, button, column, container, row, slider, text};
 use iced::{Alignment, Border, Element, Length, Padding};
 
+use crate::i18n::{Lang, Msg, dataset_label, orbital_label, tr};
 use crate::ribbon::RibbonVertex;
 use crate::surface_render::SurfaceMeshEntry;
 use crate::ui_style::palette;
@@ -207,6 +208,7 @@ pub fn to_entries(iso: &CubeIsosurface, view: &yui_core::state::CubeView) -> Vec
 pub fn view_cube_card<'a, Message: Clone + 'a>(
     state: &'a CubeState,
     view: &yui_core::state::CubeView,
+    lang: Lang,
     on_action: impl Fn(CubeAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let small_button = |label: &'static str, action: Option<CubeAction>| {
@@ -242,8 +244,8 @@ pub fn view_cube_card<'a, Message: Clone + 'a>(
     let n = state.set.num_datasets();
     if n > 1 {
         let label = match state.set.orbital_number(view.dataset) {
-            Some(o) => format!("Orbital {o} ({}/{n})", view.dataset + 1),
-            None => format!("Dataset {}/{n}", view.dataset + 1),
+            Some(o) => orbital_label(lang, o, view.dataset + 1, n),
+            None => dataset_label(lang, view.dataset + 1, n),
         };
         card = card.push(
             row![
@@ -272,7 +274,9 @@ pub fn view_cube_card<'a, Message: Clone + 'a>(
             };
             card = card.push(
                 row![
-                    text("Isolevel:").size(10).color(palette().text_subtle),
+                    text(tr(lang, Msg::IsolevelLabel))
+                        .size(10)
+                        .color(palette().text_subtle),
                     slider(
                         (top - SLIDER_DECADES)..=top,
                         isolevel_to_slider(level, shown.peak),
@@ -320,18 +324,20 @@ pub fn view_cube_card<'a, Message: Clone + 'a>(
                 r
             };
             card = card.push(swatches(
-                "+ color:",
+                tr(lang, Msg::PositiveColorLabel),
                 view.positive_color,
                 CubeAction::SetPositiveColor,
             ));
             card = card.push(swatches(
-                "- color:",
+                tr(lang, Msg::NegativeColorLabel),
                 view.negative_color,
                 CubeAction::SetNegativeColor,
             ));
             card = card.push(
                 row![
-                    text("Opacity:").size(10).color(palette().text_subtle),
+                    text(tr(lang, Msg::OpacityLabel))
+                        .size(10)
+                        .color(palette().text_subtle),
                     slider(0.1..=1.0, view.opacity, move |v| on_action(
                         CubeAction::SetOpacity(v)
                     ))
@@ -346,14 +352,18 @@ pub fn view_cube_card<'a, Message: Clone + 'a>(
             );
             if shown.positive.indices.is_empty() && shown.negative.indices.is_empty() {
                 card = card.push(
-                    text("No surface at this level")
+                    text(tr(lang, Msg::NoSurface))
                         .size(10)
                         .color(palette().text_faint),
                 );
             }
         }
         None => {
-            card = card.push(text("Loading...").size(10).color(palette().text_faint));
+            card = card.push(
+                text(tr(lang, Msg::Loading))
+                    .size(10)
+                    .color(palette().text_faint),
+            );
         }
     }
 

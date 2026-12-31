@@ -7,6 +7,7 @@
 use iced::widget::{row, text, text_input};
 use iced::{Alignment, Element, Length};
 
+use crate::i18n::{Lang, Msg, tr};
 use crate::ui_style::palette;
 use crate::viewport::camera::fit_camera_to_points;
 use yui_core::state::CameraState;
@@ -39,14 +40,14 @@ impl CanvasShape {
         CanvasShape::Custom,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            CanvasShape::Pane => "3D pane",
+            CanvasShape::Pane => tr(lang, Msg::CanvasPane),
             CanvasShape::Square => "1:1",
             CanvasShape::R4x3 => "4:3",
             CanvasShape::R3x2 => "3:2",
             CanvasShape::R16x9 => "16:9",
-            CanvasShape::Custom => "Custom",
+            CanvasShape::Custom => tr(lang, Msg::CanvasCustom),
         }
     }
 
@@ -195,18 +196,29 @@ fn number_text(v: u32) -> String {
     if v == 0 { String::new() } else { v.to_string() }
 }
 
+/// ダイアログの、行の見出しの幅。日本語は「フレームレート」などが 80 に収まらないので広くする。
+pub fn dialog_label_width(lang: Lang) -> Length {
+    Length::Fixed(match lang {
+        Lang::En => 80.0,
+        Lang::Ja => 96.0,
+    })
+}
+
 /// ダイアログに並べる、キャンバスの設定の行（形、Custom のときの大きさ、構図）。
 /// `chip` は、ダイアログごとの見た目の選択肢のボタンを作る関数。
 pub fn view_canvas_rows<'a, Message: Clone + 'a>(
     options: CanvasOptions,
+    lang: Lang,
     chip: impl Fn(String, bool, Message) -> Element<'a, Message> + Copy,
     on_action: impl Fn(CanvasAction) -> Message + Copy + 'a,
 ) -> Vec<Element<'a, Message>> {
-    let label = |s: &'static str| text(s).size(12).width(Length::Fixed(80.0));
-    let mut shape = row![label("Shape")].spacing(6).align_y(Alignment::Center);
+    let label = |m: Msg| text(tr(lang, m)).size(12).width(dialog_label_width(lang));
+    let mut shape = row![label(Msg::CanvasShapeLabel)]
+        .spacing(6)
+        .align_y(Alignment::Center);
     for s in CanvasShape::ALL {
         shape = shape.push(chip(
-            s.label().to_string(),
+            s.label(lang).to_string(),
             options.shape == s,
             on_action(CanvasAction::Shape(s)),
         ));
@@ -221,10 +233,18 @@ pub fn view_canvas_rows<'a, Message: Clone + 'a>(
         };
         rows.push(
             row![
-                label("Size"),
-                input("width", options.custom_width, CanvasAction::CustomWidth),
+                label(Msg::CanvasSizeLabel),
+                input(
+                    tr(lang, Msg::CanvasWidthPlaceholder),
+                    options.custom_width,
+                    CanvasAction::CustomWidth
+                ),
                 text("x").size(12),
-                input("height", options.custom_height, CanvasAction::CustomHeight),
+                input(
+                    tr(lang, Msg::CanvasHeightPlaceholder),
+                    options.custom_height,
+                    CanvasAction::CustomHeight
+                ),
                 text("px").size(12).color(palette().text_subtle),
             ]
             .spacing(6)
@@ -234,14 +254,14 @@ pub fn view_canvas_rows<'a, Message: Clone + 'a>(
     }
     rows.push(
         row![
-            label("Framing"),
+            label(Msg::CanvasFraming),
             chip(
-                "As on screen".to_string(),
+                tr(lang, Msg::CanvasAsOnScreen).to_string(),
                 !options.fit_all,
                 on_action(CanvasAction::FitAll(false)),
             ),
             chip(
-                "Fit all".to_string(),
+                tr(lang, Msg::CanvasFitAll).to_string(),
                 options.fit_all,
                 on_action(CanvasAction::FitAll(true)),
             ),
@@ -376,6 +396,7 @@ mod tests {
             };
             let rows = view_canvas_rows::<CanvasAction>(
                 o,
+                Lang::Ja,
                 |label, _, action| iced::widget::button(text(label)).on_press(action).into(),
                 |a| a,
             );

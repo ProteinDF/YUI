@@ -6,11 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::PlotAdapter;
+use crate::i18n::{Lang, Msg, chain_node_label, tr};
 use yui_core::plot::{Axis, PlotData, PlotKey, Point, Series};
 use yui_core::state::Atom;
 
-/// 原子の座標の散布図
-pub fn atom_positions(atoms: &[Atom]) -> PlotData {
+/// 原子の座標の散布図（系列の名前は、表示の言語に合わせる）
+pub fn atom_positions(atoms: &[Atom], lang: Lang) -> PlotData {
     let mut by_chain: BTreeMap<&str, Vec<Point>> = BTreeMap::new();
     for atom in atoms {
         by_chain.entry(&atom.chain_id).or_default().push(Point {
@@ -22,9 +23,9 @@ pub fn atom_positions(atoms: &[Atom]) -> PlotData {
     let mut data = PlotData::new(Axis::new("x (Å)"), Axis::new("y (Å)"));
     for (chain, points) in by_chain {
         let name = if chain.is_empty() {
-            "(no chain)".to_string()
+            tr(lang, Msg::SeriesNoChain).to_string()
         } else {
-            format!("Chain {chain}")
+            chain_node_label(lang, chain)
         };
         data.series.push(Series::new(name, points));
     }
@@ -81,7 +82,9 @@ mod tests {
             atom(2, "B", 2.0, 3.0),
             atom(3, "A", 4.0, 5.0),
         ];
-        let data = atom_positions(&atoms);
+        let ja = atom_positions(&atoms, Lang::Ja);
+        assert_eq!(ja.series[0].name, "鎖 A");
+        let data = atom_positions(&atoms, Lang::En);
         assert_eq!(data.series.len(), 2);
         assert_eq!(data.series[0].name, "Chain A");
         assert_eq!(data.series[0].points.len(), 2);
@@ -94,7 +97,7 @@ mod tests {
 
     #[test]
     fn no_atoms_give_an_empty_plot() {
-        assert_eq!(atom_positions(&[]).point_count(), 0);
+        assert_eq!(atom_positions(&[], Lang::En).point_count(), 0);
     }
 
     #[test]

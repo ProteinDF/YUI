@@ -41,7 +41,7 @@ impl Yui {
             }
 
             let notice = (
-                self.stereo_view_options.notice_text(),
+                self.stereo_view_options.notice_text(self.lang),
                 iced::time::Instant::now(),
             );
             self.stereo_view = Some(StereoViewState {
@@ -91,7 +91,7 @@ impl Yui {
         }
         if let Some(sv) = &mut self.stereo_view {
             sv.notice = Some((
-                self.stereo_view_options.notice_text(),
+                self.stereo_view_options.notice_text(self.lang),
                 iced::time::Instant::now(),
             ));
         }

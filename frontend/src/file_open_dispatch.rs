@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: The Yui development team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::i18n::{Lang, Msg, tr};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,13 +42,17 @@ impl FileOpenHandler {
         .find(|h| h.id() == id)
     }
 
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::TextEditor => "Text Editor",
-            Self::StructureViewer => "Structure Viewer",
-            Self::WorkspaceStateImport => "Workspace State",
-            Self::Trajectory => "Trajectory (XYZ)",
-        }
+    /// 画面に出す開き方の名前
+    pub fn label(&self, lang: Lang) -> &'static str {
+        tr(
+            lang,
+            match self {
+                Self::TextEditor => Msg::TextEditor,
+                Self::StructureViewer => Msg::StructureViewer,
+                Self::WorkspaceStateImport => Msg::WorkspaceState,
+                Self::Trajectory => Msg::TrajectoryXyz,
+            },
+        )
     }
 }
 

@@ -1,13 +1,16 @@
 //! 選択の操作（architecture.md 8.9節）。選択の状態は `Yui.selection`（利用者ごと。保存しない）。
 
 use super::Yui;
+use crate::i18n::{Msg, residues_plotted_label, tr};
 use crate::pane_view::PlotKind;
 use crate::plot::{PlotAdapter, pytools, ramachandran, sample};
 use crate::selection::{self, ViewportClick};
 use crate::status_bar::StatusMessage;
 use iced::widget::{column, container, text};
 use std::rc::Rc;
-use yui_core::ramachandran::{RamachandranPoint, ramachandran_plot, ramachandran_points};
+use yui_core::ramachandran::{
+    RamachandranPoint, SERIES_OTHER, ramachandran_plot, ramachandran_points,
+};
 use yui_core::selector::Selector;
 
 /// Ramachandran プロットの点のキャッシュ。`key` が同じ間は、計算し直さない。
@@ -65,21 +68,23 @@ impl Yui {
         let highlighted = |adapter: &dyn PlotAdapter| adapter.keys_for(&self.selection);
         match kind {
             PlotKind::AtomPositions => {
-                let data = sample::atom_positions(&self.state.molecule.atoms);
+                let data = sample::atom_positions(&self.state.molecule.atoms, self.lang);
                 crate::plot::view(data, highlighted(&sample::AtomAdapter), on_click)
             }
             PlotKind::Pytools => self.pytools_plot_view(),
             PlotKind::Ramachandran => {
                 let points = self.ramachandran_points();
-                let plot = ramachandran_plot(&points);
+                let mut plot = ramachandran_plot(&points);
+                // Gly と Pro は残基の名前なので、そのまま。「その他」の系列だけ訳す（表示用の写しを書き換える）
+                for series in &mut plot.data.series {
+                    if series.name == SERIES_OTHER {
+                        series.name = tr(self.lang, Msg::SeriesOther).to_string();
+                    }
+                }
                 let note = if points.is_empty() {
-                    "No protein residues to plot".to_string()
+                    tr(self.lang, Msg::NoResiduesToPlot).to_string()
                 } else {
-                    format!(
-                        "{} residues plotted, {} without both angles (chain ends and breaks)",
-                        plot.data.point_count(),
-                        plot.unplotted
-                    )
+                    residues_plotted_label(self.lang, plot.data.point_count(), plot.unplotted)
                 };
                 let adapter = ramachandran::RamachandranAdapter::new(points);
                 let chart = crate::plot::view(plot.data, highlighted(&adapter), on_click);

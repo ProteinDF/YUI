@@ -8,7 +8,7 @@ use iced::widget::pane_grid::{Axis, Configuration};
 use yui_core::state::{AppState, CameraState};
 
 use crate::PaneKind;
-use crate::i18n::{Lang, LanguageSetting, Msg, tr};
+use crate::i18n::{Lang, LanguageSetting, Msg, about_build_label, about_version_label, tr};
 
 /// メニューのトップレベルカテゴリ
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,19 +414,20 @@ pub fn build_id_text(hash: &str, dirty: bool) -> String {
 }
 
 /// About ダイアログ（Help -> About）
-pub fn view_about_modal<'a, Message: 'a + Clone>(on_close: Message) -> Element<'a, Message> {
+pub fn view_about_modal<'a, Message: 'a + Clone>(
+    lang: Lang,
+    on_close: Message,
+) -> Element<'a, Message> {
     let title = text("YUI").size(22);
-    let version = text(format!("Version: {}", env!("CARGO_PKG_VERSION"))).size(13);
-    let build = text(format!(
-        "Build: {}",
-        build_id_text(env!("YUI_GIT_HASH"), env!("YUI_GIT_DIRTY") == "1")
+    let version = text(about_version_label(lang, env!("CARGO_PKG_VERSION"))).size(13);
+    let build = text(about_build_label(
+        lang,
+        &build_id_text(env!("YUI_GIT_HASH"), env!("YUI_GIT_DIRTY") == "1"),
     ))
     .size(12);
-    let calver = text("Release Scheme: CalVer (YYYY.M.PATCH)").size(12);
-    let license = text("License: GPLv3 (GNU General Public License v3)").size(12);
-    let desc =
-        text("Integrated visualization platform for canonical molecular orbital calculations.")
-            .size(12);
+    let calver = text(tr(lang, Msg::AboutReleaseScheme)).size(12);
+    let license = text(tr(lang, Msg::AboutLicense)).size(12);
+    let desc = text(tr(lang, Msg::AboutDescription)).size(12);
     let palette = crate::ui_style::palette();
     let ok_btn = button(text("  OK  ").size(13))
         .on_press(on_close)
@@ -473,73 +474,78 @@ pub fn view_about_modal<'a, Message: 'a + Clone>(on_close: Message) -> Element<'
     iced::widget::stack![backdrop, centered].into()
 }
 
+/// 操作の一覧の 1 つの節（見出しと、キー・操作の組）
+pub type ControlSection = (Msg, &'static [(Msg, Msg)]);
+
 /// 操作の一覧（Help -> Mouse & Keyboard）。README の「操作」の節と同じ内容に保つ。
-pub const CONTROL_SECTIONS: &[(&str, &[(&str, &str)])] = &[
+pub const CONTROL_SECTIONS: &[ControlSection] = &[
     (
-        "3D Viewport: mouse",
+        Msg::ControlsViewportMouse,
         &[
-            ("Left drag", "Orbit around the center"),
-            ("Shift + left drag", "Pan"),
-            (
-                "Ctrl (Cmd on macOS) + left drag",
-                "Zoom (drag down to zoom out)",
-            ),
-            ("Mouse wheel", "Zoom"),
-            ("Left click on an atom", "Select only that atom"),
-            ("Shift + click", "Add the atom to the selection"),
-            (
-                "Ctrl (Cmd on macOS) + click",
-                "Toggle the atom in the selection",
-            ),
-            ("Double-click an atom", "Select its whole residue"),
-            (
-                "Click empty space",
-                "Clear the selection (Shift / Ctrl keep it)",
-            ),
-            ("Right click", "Context menu"),
+            (Msg::KeyLeftDrag, Msg::ActionOrbit),
+            (Msg::KeyShiftLeftDrag, Msg::ActionPan),
+            (Msg::KeyCtrlLeftDrag, Msg::ActionZoomDrag),
+            (Msg::KeyMouseWheel, Msg::ActionZoom),
+            (Msg::KeyLeftClickAtom, Msg::ActionSelectOnly),
+            (Msg::KeyShiftClick, Msg::ActionAddAtom),
+            (Msg::KeyCtrlClick, Msg::ActionToggleAtom),
+            (Msg::KeyDoubleClickAtom, Msg::ActionSelectResidue),
+            (Msg::KeyClickEmpty, Msg::ActionClearSelectionClick),
+            (Msg::KeyRightClick, Msg::ActionContextMenu),
         ],
     ),
     (
-        "Keyboard",
+        Msg::ControlsKeyboard,
         &[
-            ("Space", "Play / pause"),
-            ("Left / Right arrow", "Previous / next frame"),
-            ("Esc", "Clear the selection (or exit Stereo View)"),
-            ("Ctrl+S (Cmd+S on macOS)", "Save the open text file"),
-            (
-                "[ / ] (Stereo View)",
-                "Decrease / increase stereo angle (2° / 4° / 6°)",
-            ),
-            ("x (Stereo View)", "Swap left and right eyes"),
-            ("m (Stereo View)", "Switch Half SBS / Full SBS"),
+            (Msg::KeySpace, Msg::ActionPlayPause),
+            (Msg::KeyArrows, Msg::ActionPreviousNextFrame),
+            (Msg::KeyEsc, Msg::ActionEscape),
+            (Msg::KeySaveFile, Msg::ActionSaveFile),
+            (Msg::KeyStereoAngle, Msg::ActionStereoAngle),
+            (Msg::KeyStereoSwap, Msg::ActionSwapEyes),
+            (Msg::KeyStereoMode, Msg::ActionSwitchSbs),
         ],
     ),
     (
-        "Terminal",
+        Msg::Terminal,
         &[
-            ("Click the screen", "Type into the terminal (cyan border)"),
-            ("Ctrl+C", "Interrupt the running program"),
-            ("Ctrl+Shift+C / V (Cmd+C / V on macOS)", "Copy / paste"),
-            ("Shift+Insert", "Paste"),
-            ("Mouse wheel, Shift+PageUp / PageDown", "Scroll the history"),
+            (Msg::KeyClickScreen, Msg::ActionTypeInTerminal),
+            (Msg::KeyInterrupt, Msg::ActionInterrupt),
+            (Msg::KeyCopyPaste, Msg::ActionCopyPaste),
+            (Msg::KeyShiftInsert, Msg::PasteText),
+            (Msg::KeyScrollHistory, Msg::ActionScrollHistory),
         ],
     ),
 ];
 
+/// 操作の一覧のカードの幅と、左の列（キー）の幅。どちらの言語でも、行が折り返さない大きさ
+const CONTROLS_CARD_WIDTH: f32 = 680.0;
+const CONTROLS_KEY_WIDTH: f32 = 260.0;
+
 /// 操作の一覧のダイアログ（Help -> Mouse & Keyboard）
-pub fn view_controls_modal<'a, Message: 'a + Clone>(on_close: Message) -> Element<'a, Message> {
+pub fn view_controls_modal<'a, Message: 'a + Clone>(
+    lang: Lang,
+    on_close: Message,
+) -> Element<'a, Message> {
     let palette = crate::ui_style::palette();
     let mut sections = column![].spacing(10);
-    for (heading, rows) in CONTROL_SECTIONS {
-        let mut lines = column![text(*heading).size(13).color(palette.text_secondary)].spacing(4);
-        for (keys, action) in rows.iter() {
+    for &(heading, rows) in CONTROL_SECTIONS {
+        let mut lines = column![
+            text(tr(lang, heading))
+                .size(13)
+                .color(palette.text_secondary)
+        ]
+        .spacing(4);
+        for &(keys, action) in rows {
             lines = lines.push(
                 row![
-                    text(*keys)
+                    text(tr(lang, keys))
                         .size(12)
                         .color(palette.text)
-                        .width(iced::Length::Fixed(250.0)),
-                    text(*action).size(12).color(palette.text_secondary),
+                        .width(iced::Length::Fixed(CONTROLS_KEY_WIDTH)),
+                    text(tr(lang, action))
+                        .size(12)
+                        .color(palette.text_secondary),
                 ]
                 .spacing(10),
             );
@@ -552,7 +558,7 @@ pub fn view_controls_modal<'a, Message: 'a + Clone>(on_close: Message) -> Elemen
         .style(move |_theme, status| ui_style::accent_button_style(&palette, status));
 
     let content = column![
-        text("Mouse & Keyboard").size(20),
+        text(tr(lang, Msg::MouseAndKeyboardTitle)).size(20),
         iced::widget::Space::new().height(10),
         iced::widget::scrollable(container(sections).padding([0, 14]))
             .height(iced::Length::Fixed(440.0)),
@@ -562,7 +568,7 @@ pub fn view_controls_modal<'a, Message: 'a + Clone>(on_close: Message) -> Elemen
     .spacing(4);
 
     let modal_card = container(content)
-        .width(560)
+        .width(CONTROLS_CARD_WIDTH)
         .padding(20)
         .style(move |_theme| ui_style::menu_card_style(&palette));
 

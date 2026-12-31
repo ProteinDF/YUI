@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
-use crate::canvas::{CanvasAction, CanvasOptions};
+use crate::canvas::{CanvasAction, CanvasOptions, dialog_label_width};
+use crate::i18n::{Lang, Msg, tr};
 use crate::stereo::{StereoAction, StereoMode, StereoOptions};
 use crate::viewport::primitive::ViewportPrimitive;
 
@@ -80,6 +81,7 @@ impl PngOptions {
 /// 書き出しのダイアログ（設定を選んで、「Export...」で保存先の選択へ進む）
 pub fn view_png_dialog<'a, Message: Clone + 'a>(
     options: PngOptions,
+    lang: Lang,
     on_action: impl Fn(PngDialogAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let chip = |label: String, selected: bool, action: PngDialogAction| {
@@ -89,10 +91,11 @@ pub fn view_png_dialog<'a, Message: Clone + 'a>(
             .on_press(on_action(action))
     };
     let canvas_rows =
-        crate::canvas::view_canvas_rows(options.canvas, crate::canvas::chip, move |a| {
+        crate::canvas::view_canvas_rows(options.canvas, lang, crate::canvas::chip, move |a| {
             on_action(PngDialogAction::Canvas(a))
         });
-    let mut widths = row![text("Width").size(12).width(Length::Fixed(80.0))].spacing(6);
+    let label = |m: Msg| text(tr(lang, m)).size(12).width(dialog_label_width(lang));
+    let mut widths = row![label(Msg::Width)].spacing(6);
     for w in WIDTH_PRESETS {
         widths = widths.push(chip(
             format!("{w} px"),
@@ -100,28 +103,28 @@ pub fn view_png_dialog<'a, Message: Clone + 'a>(
             PngDialogAction::SetWidth(w),
         ));
     }
-    let mut smoothing = row![text("Smoothing").size(12).width(Length::Fixed(80.0))].spacing(6);
+    let mut smoothing = row![label(Msg::Smoothing)].spacing(6);
     for f in SMOOTHING_PRESETS {
-        let label = if f == 1 {
-            "Off".to_string()
+        let name = if f == 1 {
+            tr(lang, Msg::Off).to_string()
         } else {
             format!("{f}x")
         };
         smoothing = smoothing.push(chip(
-            label,
+            name,
             options.smoothing == f,
             PngDialogAction::SetSmoothing(f),
         ));
     }
     let background = row![
-        text("Background").size(12).width(Length::Fixed(80.0)),
+        label(Msg::Background),
         chip(
-            "Scene color".to_string(),
+            tr(lang, Msg::SceneColor).to_string(),
             !options.transparent,
             PngDialogAction::SetTransparent(false),
         ),
         chip(
-            "Transparent".to_string(),
+            tr(lang, Msg::Transparent).to_string(),
             options.transparent,
             PngDialogAction::SetTransparent(true),
         ),
@@ -129,11 +132,11 @@ pub fn view_png_dialog<'a, Message: Clone + 'a>(
     .spacing(6);
 
     let stereo_rows =
-        crate::stereo::view_stereo_rows(options.stereo, crate::canvas::chip, move |a| {
+        crate::stereo::view_stereo_rows(options.stereo, lang, crate::canvas::chip, move |a| {
             on_action(PngDialogAction::Stereo(a))
         });
 
-    let mut body = column![text("Export Image (PNG)").size(14)].spacing(10);
+    let mut body = column![text(tr(lang, Msg::DialogExportPng)).size(14)].spacing(10);
     for r in canvas_rows {
         body = body.push(r);
     }
@@ -148,17 +151,16 @@ pub fn view_png_dialog<'a, Message: Clone + 'a>(
         body = body.push(r);
     }
     let card = container(
-        body.push(
-            text("Smoothing draws larger and averages down; it is lowered automatically for very large images.")
-                .size(11))
-            .push(
+        body.push(text(tr(lang, Msg::SmoothingNote)).size(11)).push(
             row![
-                button(text("Export...").size(12))
+                button(text(tr(lang, Msg::ExportEllipsis)).size(12))
                     .padding([4, 12])
-                    .style(crate::ui_style::accent_button).on_press(on_action(PngDialogAction::Export)),
-                button(text("Cancel").size(12))
+                    .style(crate::ui_style::accent_button)
+                    .on_press(on_action(PngDialogAction::Export)),
+                button(text(tr(lang, Msg::Cancel)).size(12))
                     .padding([4, 12])
-                    .style(crate::ui_style::secondary_button).on_press(on_action(PngDialogAction::Cancel)),
+                    .style(crate::ui_style::secondary_button)
+                    .on_press(on_action(PngDialogAction::Cancel)),
             ]
             .spacing(8),
         ),
@@ -190,6 +192,7 @@ pub enum PngExportInput {
 
 /// 保存ダイアログを開き、`input` を描いて PNG で書き出す。キャンセルは `Ok(None)`。
 pub async fn export_png_file(
+    lang: Lang,
     suggested_name: Option<String>,
     input: PngExportInput,
     width: u32,
@@ -197,7 +200,7 @@ pub async fn export_png_file(
     smoothing: u32,
 ) -> Result<Option<(String, Option<PathBuf>)>, String> {
     let dialog = rfd::AsyncFileDialog::new()
-        .add_filter("PNG Image (*.png)", &["png"])
+        .add_filter(tr(lang, Msg::FilterPng), &["png"])
         .set_file_name(suggested_name.unwrap_or_else(|| "view.png".to_string()));
     let Some(handle) = dialog.save_file().await else {
         return Ok(None);
@@ -277,9 +280,10 @@ mod tests {
 
     #[test]
     fn test_dialog_view_builds() {
-        let _: Element<'_, PngDialogAction> = view_png_dialog(PngOptions::default(), |a| a);
+        let _: Element<'_, PngDialogAction> =
+            view_png_dialog(PngOptions::default(), Lang::En, |a| a);
         let mut sbs = PngOptions::default();
         sbs.stereo.mode = StereoMode::HalfSbs;
-        let _: Element<'_, PngDialogAction> = view_png_dialog(sbs, |a| a);
+        let _: Element<'_, PngDialogAction> = view_png_dialog(sbs, Lang::Ja, |a| a);
     }
 }

@@ -8,6 +8,7 @@ use std::path::Path;
 use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text};
 use iced::{Alignment, Element, Fill, Length};
 
+use crate::i18n::{self, Lang, Msg, tr};
 use crate::menu::{
     CommandInvocation, CommandItem, CommandRegistry, ItemStyle, MenuItem, MenuRegistry, location,
 };
@@ -128,7 +129,7 @@ pub fn register(commands: &mut CommandRegistry, menus: &mut MenuRegistry) {
     commands.register_plain("view.plugins", || crate::app::Message::PluginsDialogOpen);
     menus.contribute(location::VIEW, 400, |ctx| {
         vec![MenuItem::Command(CommandItem::new(
-            crate::i18n::tr(ctx.lang, crate::i18n::Msg::Plugins),
+            tr(ctx.lang, Msg::Plugins),
             CommandInvocation::plain("view.plugins"),
             ItemStyle::DROPDOWN,
         ))]
@@ -140,29 +141,28 @@ pub fn view_plugins_modal<'a, Message: 'a + Clone>(
     rows: &[Row],
     dir: Option<&Path>,
     notice: Option<&str>,
+    lang: Lang,
     on_open_log: Message,
     on_close: Message,
     on_toggle: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
     let palette = ui_style::palette();
-    let title = text("Plugins").size(20);
+    let title = text(tr(lang, Msg::PluginsTitle)).size(20);
     let folder = dir
         .map(|d| d.display().to_string())
-        .unwrap_or_else(|| "(no configuration folder)".into());
-    let folder_line = text(format!("Folder: {folder}")).size(11);
+        .unwrap_or_else(|| tr(lang, Msg::NoPluginFolder).into());
+    let folder_line = text(i18n::plugin_folder_label(lang, &folder)).size(11);
 
     let mut list = column![].spacing(10);
     if rows.is_empty() {
-        list = list.push(
-            text("No plugins found. Put a plugin folder in the folder above and restart.").size(12),
-        );
+        list = list.push(text(tr(lang, Msg::NoPlugins)).size(12));
     }
     for r in rows {
-        list = list.push(plugin_row(r, &palette, on_toggle(r.name.clone())));
+        list = list.push(plugin_row(r, lang, &palette, on_toggle(r.name.clone())));
     }
 
     let notice_line = notice.map(|n| text(n.to_string()).size(12));
-    let open_log_btn = button(text("Open plugin.log").size(13))
+    let open_log_btn = button(text(tr(lang, Msg::OpenPluginLog)).size(13))
         .padding([4, 12])
         .style(ui_style::secondary_button);
     let open_log_btn = if dir.is_some() {
@@ -170,11 +170,11 @@ pub fn view_plugins_modal<'a, Message: 'a + Clone>(
     } else {
         open_log_btn
     };
-    let close_btn = button(text("Close").size(13))
+    let close_btn = button(text(tr(lang, Msg::Close)).size(13))
         .on_press(on_close)
         .padding([4, 16])
         .style(move |_theme, status| ui_style::accent_button_style(&palette, status));
-    let footer_note = text("Changes take effect after restart.").size(11);
+    let footer_note = text(tr(lang, Msg::RestartToApply)).size(11);
     let actions = row![open_log_btn, space().width(Fill), close_btn]
         .width(Fill)
         .align_y(Alignment::Center);
@@ -216,24 +216,23 @@ pub fn view_plugins_modal<'a, Message: 'a + Clone>(
 
 fn plugin_row<'a, Message: 'a + Clone>(
     r: &Row,
+    lang: Lang,
     palette: &UiPalette,
     toggle: Message,
 ) -> Element<'a, Message> {
     let p = *palette;
     let (state_label, state_color) = match &r.state {
-        State::Loaded => ("Loaded".to_string(), p.text_secondary),
-        State::Enabled => ("Enabled (restart to load)".to_string(), p.text_secondary),
-        State::Disabled => ("Disabled".to_string(), p.text_disabled),
-        State::Failed(reason) => (format!("Failed: {reason}"), p.text_muted),
+        State::Loaded => (tr(lang, Msg::PluginLoaded).to_string(), p.text_secondary),
+        State::Enabled => (tr(lang, Msg::PluginEnabled).to_string(), p.text_secondary),
+        State::Disabled => (tr(lang, Msg::PluginDisabled).to_string(), p.text_disabled),
+        State::Failed(reason) => (i18n::plugin_failed_label(lang, reason), p.text_muted),
     };
     let meta = if r.version.is_empty() {
         String::new()
-    } else if r.author.is_empty() {
-        format!("version {}", r.version)
     } else {
-        format!("version {} · {}", r.version, r.author)
+        i18n::plugin_meta_label(lang, &r.version, &r.author)
     };
-    let toggle_label = if r.enabled { "Disable" } else { "Enable" };
+    let toggle_label = tr(lang, if r.enabled { Msg::Disable } else { Msg::Enable });
     let toggle_btn = button(text(toggle_label).size(12))
         .on_press(toggle)
         .padding([3, 10])
@@ -388,6 +387,7 @@ mod tests {
                 rows,
                 dir,
                 Some(NOTICE),
+                Lang::En,
                 Msg::OpenLog,
                 Msg::Close,
                 Msg::Toggle,

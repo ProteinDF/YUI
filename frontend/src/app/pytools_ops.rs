@@ -5,6 +5,7 @@
 //! 3D で選んだ原子を点の強調にする（選択は 3D と共通の `Yui.selection`）。
 
 use super::{Message, Yui};
+use crate::i18n::{Msg, atoms_match_label, not_linked_label, plot_note_label, tr};
 use crate::pane_view::{self, PlotKind};
 use crate::status_bar::StatusMessage;
 use iced::widget::{column, container, text};
@@ -25,9 +26,12 @@ pub(crate) struct PytoolsMapCache {
 }
 
 /// File → Open Plot (pytools)... のダイアログ。ファイル名と中身の文字列を返す（キャンセルは `None`）。
-pub async fn open_plot_dialog() -> Result<Option<(String, String)>, String> {
+pub async fn open_plot_dialog(lang: crate::i18n::Lang) -> Result<Option<(String, String)>, String> {
     let Some(handle) = rfd::AsyncFileDialog::new()
-        .add_filter("pytools plot", &["yaml", "yml"])
+        .add_filter(
+            crate::i18n::tr(lang, crate::i18n::Msg::FilterPytoolsPlot),
+            &["yaml", "yml"],
+        )
         .pick_file()
         .await
     else {
@@ -114,28 +118,21 @@ impl Yui {
     pub(super) fn pytools_plot_view(&self) -> iced::Element<'_, Message> {
         let subtle = crate::ui_style::palette().text_subtle;
         let Some(state) = &self.pytools_plot else {
-            return container(
-                text("No plot is open. Use File → Open Plot (pytools)...")
-                    .size(12)
-                    .color(subtle),
-            )
-            .padding(8)
-            .into();
+            return container(text(tr(self.lang, Msg::NoPlotOpen)).size(12).color(subtle))
+                .padding(8)
+                .into();
         };
         let link_note = match self.pytools_atom_map().as_deref() {
-            None => "No structure is open, so the points are not linked to atoms".to_string(),
-            Some(Ok(map)) => format!("{} atoms match the structure", map.len()),
-            Some(Err(e)) => format!("Not linked to the structure: {e}"),
+            None => tr(self.lang, Msg::PlotNoStructure).to_string(),
+            Some(Ok(map)) => atoms_match_label(self.lang, map.len()),
+            Some(Err(e)) => not_linked_label(self.lang, &e.to_string()),
         };
         let title = if state.plot.title.is_empty() {
             state.file_name.clone()
         } else {
             format!("{} ({})", state.plot.title, state.file_name)
         };
-        let note = format!(
-            "{title}: {} points. {link_note}",
-            state.plot.plot.point_count()
-        );
+        let note = plot_note_label(self.lang, &title, state.plot.plot.point_count(), &link_note);
         let highlighted = self
             .plot_adapter(PlotKind::Pytools)
             .keys_for(&self.selection);

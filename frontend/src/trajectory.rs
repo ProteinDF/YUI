@@ -37,9 +37,14 @@ pub async fn open_from_bytes(
 
 /// File → Open Trajectory... のダイアログ。ネイティブ版は、ファイルを全部は読まず、索引だけ作る
 /// （再生のときに、必要なフレームだけ読む）。ブラウザ版は、ファイルの内容をメモリに持つ。
-pub async fn open_trajectory_dialog() -> Result<Option<Arc<XyzTrajectory>>, String> {
+pub async fn open_trajectory_dialog(
+    lang: crate::i18n::Lang,
+) -> Result<Option<Arc<XyzTrajectory>>, String> {
     let Some(handle) = rfd::AsyncFileDialog::new()
-        .add_filter("XYZ trajectory", &["xyz"])
+        .add_filter(
+            crate::i18n::tr(lang, crate::i18n::Msg::FilterTrajectory),
+            &["xyz"],
+        )
         .pick_file()
         .await
     else {

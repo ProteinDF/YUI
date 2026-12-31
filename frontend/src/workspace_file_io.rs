@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::i18n::{Lang, Msg, tr};
 use crate::menu_bar;
 use yui_core::atom_group::AtomGroup;
 use yui_core::state::AppState;
@@ -51,9 +52,11 @@ pub fn apply_loaded_workspace_yaml(yaml_content: &str) -> Result<LoadedWorkspace
 
 /// ファイル選択ダイアログを開き、YAMLワークスペースを読み込む非同期関数。
 /// ユーザーによるキャンセル時は `Ok(None)` を返す。
-pub async fn open_workspace_file_dialog()
--> Result<Option<(String, Option<PathBuf>, String)>, String> {
-    let dialog = rfd::AsyncFileDialog::new().add_filter("YAML Workspace", &["yaml", "yml"]);
+pub async fn open_workspace_file_dialog(
+    lang: Lang,
+) -> Result<Option<(String, Option<PathBuf>, String)>, String> {
+    let dialog =
+        rfd::AsyncFileDialog::new().add_filter(tr(lang, Msg::FilterWorkspace), &["yaml", "yml"]);
     let Some(handle) = dialog.pick_file().await else {
         return Ok(None);
     };
@@ -74,12 +77,13 @@ pub async fn open_workspace_file_dialog()
 /// 「名前を付けて保存」ダイアログを開き、ワークスペースを保存する非同期関数。
 /// ユーザーによるキャンセル時は `Ok(None)` を返す。
 pub async fn save_workspace_file_as(
+    lang: Lang,
     suggested_name: Option<String>,
     yaml_content: String,
 ) -> Result<Option<(String, Option<PathBuf>)>, String> {
     let default_name = suggested_name.unwrap_or_else(|| "workspace.yaml".to_string());
     let dialog = rfd::AsyncFileDialog::new()
-        .add_filter("YAML Workspace", &["yaml", "yml"])
+        .add_filter(tr(lang, Msg::FilterWorkspace), &["yaml", "yml"])
         .set_file_name(&default_name);
 
     let handle = match dialog.save_file().await {
@@ -105,6 +109,7 @@ pub async fn save_workspace_file_as(
 /// 直前のパスがあれば直接上書き保存し、無ければ保存ダイアログを開く。
 #[allow(unused_variables)]
 pub async fn save_workspace_file(
+    lang: Lang,
     current_path: Option<PathBuf>,
     suggested_name: Option<String>,
     yaml_content: String,
@@ -123,7 +128,7 @@ pub async fn save_workspace_file(
         }
     }
 
-    save_workspace_file_as(suggested_name, yaml_content).await
+    save_workspace_file_as(lang, suggested_name, yaml_content).await
 }
 
 /// ファイルパスまたはファイル名から構造エクスポート形式を解決する純粋関数。
@@ -152,13 +157,14 @@ pub fn resolve_structure_export_format(
 /// 保存ダイアログを開き、ユーザーが選択したファイル拡張子に基づいて
 /// 形式（PDB / mmCIF）を自動決定して書き出す。
 pub async fn export_structure_file(
+    lang: Lang,
     suggested_name: Option<String>,
     atom_group: AtomGroup,
 ) -> Result<Option<(String, Option<PathBuf>)>, String> {
     let default_name = suggested_name.unwrap_or_else(|| "structure.pdb".to_string());
     let dialog = rfd::AsyncFileDialog::new()
-        .add_filter("PDB Structure (*.pdb, *.ent)", &["pdb", "ent"])
-        .add_filter("PDBx/mmCIF Structure (*.cif, *.mmcif)", &["cif", "mmcif"])
+        .add_filter(tr(lang, Msg::FilterPdb), &["pdb", "ent"])
+        .add_filter(tr(lang, Msg::FilterMmcif), &["cif", "mmcif"])
         .set_file_name(&default_name);
 
     let handle = match dialog.save_file().await {

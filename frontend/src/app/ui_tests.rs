@@ -1353,7 +1353,7 @@ fn test_panes_tabs_editor_buttons_and_hints_switch_to_japanese() {
         "Python コンソール",
         "ターミナル",
         "AI チャット",
-        "構造が読み込まれていません。\n「プロジェクト」タブか「ファイル > 開く」から開いてください。",
+        "構造が読み込まれていません。\n「プロジェクト」タブか、\n「ファイル > ワークスペースを開く (YAML)...」から\n開いてください。",
     ] {
         assert!(visible(&app, expected), "missing '{expected}'");
     }
@@ -1466,6 +1466,253 @@ fn assert_fit_in_one_line(app: &Yui, labels: &[(&str, f32)]) {
     }
 }
 
+/// ダイアログの `labels`（文字と大きさ）が、どれも画面にあり、折り返さず、切れていないことを確かめる
+fn assert_dialog_fits(app: &Yui, labels: &[(String, f32)]) {
+    let _gpu = crate::test_gpu::lock();
+    let mut ui = iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+    let found = texts(&mut ui);
+    for (label, size) in labels {
+        let matched: Vec<_> = found.iter().filter(|t| &t.0 == label).collect();
+        assert!(
+            !matched.is_empty(),
+            "'{label}' is on the screen ({:?})",
+            app.lang
+        );
+        for (_, bounds, visible_bounds) in matched {
+            let lines = label.lines().count() as f32;
+            assert!(
+                bounds.height < lines * size * 1.3 + 0.5,
+                "'{label}' wraps ({:?}): {bounds:?}",
+                app.lang
+            );
+            assert!(
+                visible_bounds.is_some_and(|v| {
+                    v.width >= bounds.width - 0.5 && v.height >= bounds.height - 0.5
+                }),
+                "'{label}' is cut off ({:?}): {bounds:?} {visible_bounds:?}",
+                app.lang
+            );
+        }
+    }
+}
+
+#[test]
+fn test_export_dialogs_fit_in_both_languages() {
+    use crate::canvas::CanvasShape;
+    use crate::i18n::{self, Lang, Msg, tr};
+    use crate::stereo::StereoMode;
+
+    for lang in [Lang::En, Lang::Ja] {
+        let at = |msg: Msg, size: f32| (tr(lang, msg).to_string(), size);
+        let chips =
+            |msgs: &[Msg]| -> Vec<(String, f32)> { msgs.iter().map(|&m| at(m, 12.0)).collect() };
+        let canvas = [
+            Msg::CanvasShapeLabel,
+            Msg::CanvasPane,
+            Msg::CanvasCustom,
+            Msg::CanvasFraming,
+            Msg::CanvasAsOnScreen,
+            Msg::CanvasFitAll,
+            Msg::Stereo,
+            Msg::Angle,
+            Msg::SwapEyes,
+            Msg::EyesNormal,
+            Msg::EyesSwapped,
+            Msg::Cancel,
+        ];
+        let mut app = app_with_structure();
+        app.lang = lang;
+
+        // PNG（幅の候補がある形と、大きさを指定する形）
+        app.png_dialog = true;
+        app.png_options.stereo.mode = StereoMode::HalfSbs;
+        let mut png = chips(&canvas);
+        png.extend(chips(&[
+            Msg::Smoothing,
+            Msg::Off,
+            Msg::Background,
+            Msg::SceneColor,
+            Msg::Transparent,
+            Msg::ExportEllipsis,
+        ]));
+        png.push(at(Msg::DialogExportPng, 14.0));
+        let mut with_width = png.clone();
+        with_width.push(at(Msg::Width, 12.0));
+        assert_dialog_fits(&app, &with_width);
+        app.png_options.canvas.shape = CanvasShape::Custom;
+        png.push(at(Msg::CanvasSizeLabel, 12.0));
+        assert_dialog_fits(&app, &png);
+        app.png_dialog = false;
+
+        // SVG
+        app.svg_dialog = true;
+        let mut svg = chips(&[
+            Msg::CanvasShapeLabel,
+            Msg::CanvasFraming,
+            Msg::Width,
+            Msg::ExportEllipsis,
+            Msg::Cancel,
+        ]);
+        svg.push(at(Msg::DialogExportSvg, 14.0));
+        assert_dialog_fits(&app, &svg);
+        app.svg_dialog = false;
+
+        // アニメーション
+        app.movie_dialog = true;
+        app.movie_options.stereo.mode = StereoMode::HalfSbs;
+        let mut movie = chips(&canvas);
+        movie.extend(chips(&[
+            Msg::MotionLabel,
+            Msg::Spin,
+            Msg::Rock,
+            Msg::MotionFile,
+            Msg::FileLabel,
+            Msg::ChooseFile,
+            Msg::FrameRate,
+            Msg::Length,
+            Msg::Width,
+            Msg::Smoothing,
+            Msg::MakeWithFfmpeg,
+            Msg::FramesOnly,
+            Msg::ChooseFolder,
+        ]));
+        movie.push(at(Msg::DialogExportAnimation, 14.0));
+        movie.push((i18n::movie_frames_label(lang, app.frame_count()), 12.0));
+        movie.push((i18n::seconds_label(lang, 12), 12.0));
+        movie.push((tr(lang, Msg::NoFileChosen).to_string(), 11.0));
+        assert_dialog_fits(&app, &movie);
+
+        // 書き出し中の帯（保存先のフォルダーを選んでいる間も出る）
+        assert!(click(&mut app, tr(lang, Msg::ChooseFolder)));
+        let total = app.movie.as_ref().expect("a job").total;
+        assert_dialog_fits(
+            &app,
+            &[
+                (i18n::movie_progress_label(lang, 0, total), 13.0),
+                at(Msg::Cancel, 12.0),
+            ],
+        );
+    }
+}
+
+#[test]
+fn test_share_confirm_and_plugin_dialogs_fit_in_both_languages() {
+    use crate::i18n::{self, Lang, Msg, tr};
+    use crate::plugin_list::{Row, State};
+    use crate::share_dialog::{CreatedInvite, InviteInfo, ShareState};
+
+    for lang in [Lang::En, Lang::Ja] {
+        let at = |msg: Msg, size: f32| (tr(lang, msg).to_string(), size);
+        let mut app = Yui {
+            lang,
+            ..Yui::default()
+        };
+
+        // Share
+        app.share_dialog = Some(ShareState {
+            created: Some(CreatedInvite {
+                token: "f".repeat(64),
+                id: "abc123def456".into(),
+                role: "viewer".into(),
+                expires_in_secs: 86_400,
+            }),
+            invites: vec![InviteInfo {
+                id: "abc123def456".into(),
+                role: "viewer".into(),
+                expires_in_secs: 86_390,
+            }],
+            ..ShareState::default()
+        });
+        assert_dialog_fits(
+            &app,
+            &[
+                at(Msg::ShareTitle, 14.0),
+                at(Msg::ShareRole, 12.0),
+                at(Msg::RoleViewer, 12.0),
+                at(Msg::RoleEditor, 12.0),
+                at(Msg::ShareValidFor, 12.0),
+                at(Msg::LifetimeHour, 12.0),
+                at(Msg::LifetimeWeek, 12.0),
+                at(Msg::CreateInvitation, 12.0),
+                at(Msg::CopyLink, 12.0),
+                at(Msg::CopyToken, 12.0),
+                at(Msg::ActiveInvitations, 12.0),
+                at(Msg::Refresh, 12.0),
+                (
+                    i18n::invite_row_label(lang, "viewer", "abc123def456", 86_390),
+                    11.0,
+                ),
+                at(Msg::Revoke, 11.0),
+                at(Msg::Close, 12.0),
+            ],
+        );
+        app.share_dialog = None;
+
+        // 閉じるときと、終了するときの確認
+        let _ = app.update(Message::MenuAction(MenuAction::FileNewTextFile));
+        let _ = app.update(Message::MenuAction(MenuAction::FileNewTextFile));
+        let ids = app.documents.ids();
+        for &id in &ids {
+            app.documents.get_mut(id).expect("a document").is_dirty = true;
+        }
+        app.pending_close = Some(ids[0]);
+        assert_dialog_fits(
+            &app,
+            &[
+                (i18n::close_confirm_label(lang, "Untitled-1"), 14.0),
+                at(Msg::UnsavedDetail, 12.0),
+                at(Msg::Save, 12.0),
+                at(Msg::DontSave, 12.0),
+                at(Msg::Cancel, 12.0),
+            ],
+        );
+        app.pending_close = None;
+        app.quit_dialog = true;
+        let names = app.unsaved_file_names();
+        assert_dialog_fits(
+            &app,
+            &[
+                (i18n::quit_confirm_label(lang, 2), 14.0),
+                (
+                    crate::text_editor_pane::quit_dialog_detail(&names, lang),
+                    12.0,
+                ),
+                at(Msg::SaveAll, 12.0),
+                at(Msg::DontSave, 12.0),
+                at(Msg::Cancel, 12.0),
+            ],
+        );
+        app.quit_dialog = false;
+
+        // プラグインの一覧（名前などのプラグインが出す文字は訳さない）
+        app.plugin_rows = vec![Row {
+            name: "hello-yui".into(),
+            version: "0.1.0".into(),
+            author: "YUI project".into(),
+            description: "Adds View > Say hello.".into(),
+            enabled: true,
+            state: State::Enabled,
+        }];
+        app.plugin_notice = Some(tr(lang, Msg::PluginSaved).to_string());
+        app.show_plugins = true;
+        assert_dialog_fits(
+            &app,
+            &[
+                at(Msg::PluginsTitle, 20.0),
+                ("hello-yui".to_string(), 14.0),
+                (i18n::plugin_meta_label(lang, "0.1.0", "YUI project"), 11.0),
+                ("Adds View > Say hello.".to_string(), 12.0),
+                at(Msg::PluginEnabled, 12.0),
+                at(Msg::Disable, 12.0),
+                at(Msg::PluginSaved, 12.0),
+                at(Msg::RestartToApply, 11.0),
+                at(Msg::OpenPluginLog, 13.0),
+                at(Msg::Close, 13.0),
+            ],
+        );
+    }
+}
+
 #[test]
 fn test_inspector_switches_between_english_and_japanese() {
     use crate::i18n::Lang;
@@ -1484,7 +1731,6 @@ fn test_inspector_switches_between_english_and_japanese() {
         "+ Add",
         "Selection:",
         "Kind:",
-        "Interaction",
         "Interactions",
         "Types:",
         "All (4 kinds)",
@@ -1567,6 +1813,139 @@ fn test_inspector_switches_between_english_and_japanese() {
     app.lang = Lang::En;
     assert!(visible(&app, "No representations"));
     assert!(visible(&app, "Click '+ Add' above to create one,"));
+}
+
+#[test]
+fn test_hints_quote_the_japanese_item_names_and_do_not_wrap() {
+    use crate::i18n::{Lang, Msg, tr};
+
+    let hint = tr(Lang::Ja, Msg::NoStructureHint);
+    let open = tr(Lang::Ja, Msg::OpenYamlState);
+    assert!(hint.contains(&format!("「ファイル > {open}」")), "{hint}");
+    let save = tr(Lang::Ja, Msg::SaveAsNamedSelection);
+    let named = tr(Lang::Ja, Msg::NamedSelectionHint);
+    assert!(named.contains(&format!("「{save}」")), "{named}");
+
+    // どの行も折り返さない（書いた改行の数だけの高さになる）
+    let app = Yui {
+        lang: Lang::Ja,
+        ..Yui::default()
+    };
+    let _gpu = crate::test_gpu::lock();
+    let mut ui = iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+    let found = texts(&mut ui);
+    let height = found
+        .iter()
+        .find(|t| t.0 == hint)
+        .map(|t| t.1.height)
+        .expect("the hint is on the screen");
+    let lines = hint.lines().count() as f32;
+    assert!(
+        height < lines * 14.0 * 1.3 + 0.5,
+        "the hint wraps: {height}"
+    );
+}
+
+#[test]
+fn test_context_menus_and_open_with_bar_switch_to_japanese() {
+    use crate::i18n::Lang;
+
+    let mut app = app_with_structure();
+    app.lang = Lang::Ja;
+
+    app.tree_context_menu = Some((
+        [200.0, 150.0],
+        TreeContextTarget {
+            key: "c:1:A".to_string(),
+            label: "Chain A".to_string(),
+            selector: yui_core::selector::Selector::All,
+        },
+    ));
+    assert_fit_in_one_line(
+        &app,
+        &[
+            ("ツリー項目のメニュー", 11.0),
+            ("選択して強調", 11.0),
+            ("名前付き選択として保存", 11.0),
+            ("表示:", 11.0),
+        ],
+    );
+    app.tree_context_menu = None;
+
+    app.context_menu = Some((
+        [200.0, 150.0],
+        ContextMenuTarget {
+            atom_id: 1,
+            element: "C".to_string(),
+            atom_name: "CA".to_string(),
+            residue_name: "ALA".to_string(),
+            residue_id: Some(1),
+            chain_id: "A".to_string(),
+            position: [0.0; 3],
+        },
+    ));
+    assert_fit_in_one_line(
+        &app,
+        &[
+            ("オブジェクトのメニュー", 11.0),
+            ("原子を選択", 12.0),
+            ("残基を選択", 12.0),
+            ("残基を名前付き選択として保存", 11.0),
+            ("原子を隠す", 12.0),
+            ("単色 (黄)", 11.0),
+        ],
+    );
+    app.context_menu = None;
+
+    app.rep_context_menu = Some((
+        [200.0, 150.0],
+        RepContextTarget {
+            index: 0,
+            id: "rep_x".to_string(),
+            kind: yui_core::RepresentationKind::Cartoon,
+            visible: true,
+        },
+    ));
+    assert_fit_in_one_line(
+        &app,
+        &[
+            ("表示形式のメニュー", 11.0),
+            ("表示形式を隠す", 11.0),
+            ("削除", 11.0),
+            ("二次構造", 11.0),
+        ],
+    );
+    app.rep_context_menu = None;
+
+    app.file_context_menu = Some((
+        [200.0, 150.0],
+        crate::file_open_dispatch::OpenWithTarget {
+            path: "state.yaml".to_string(),
+            handlers: vec![
+                FileOpenHandler::WorkspaceStateImport,
+                FileOpenHandler::TextEditor,
+            ],
+        },
+    ));
+    assert_fit_in_one_line(&app, &[("開き方", 11.0), ("ワークスペースの状態", 11.0)]);
+    app.file_context_menu = None;
+
+    // 画面の上に出る、開き方の帯
+    app.pending_open_choice = Some((
+        "a/run.xyz".to_string(),
+        vec![FileOpenHandler::Trajectory, FileOpenHandler::TextEditor],
+    ));
+    assert_fit_in_one_line(
+        &app,
+        &[
+            ("'run.xyz' の開き方:", 13.0),
+            ("軌跡 (XYZ)", 12.0),
+            ("キャンセル", 12.0),
+        ],
+    );
+    app.lang = Lang::En;
+    assert!(visible(&app, "Open 'run.xyz' with:"));
+    assert!(visible(&app, "Trajectory (XYZ)"));
 }
 
 #[test]
@@ -1877,6 +2256,158 @@ fn test_playback_bar_switches_languages_and_fits() {
     assert!(click(&mut app, "再生"));
     assert!(app.playback.playing);
     assert_fit_in_one_line(&app, &[("一時停止", 11.0), ("ループ: 往復", 11.0)]);
+}
+
+#[test]
+fn test_about_dialog_switches_languages_and_fits() {
+    use crate::i18n::{self, Lang, Msg, tr};
+    let build = crate::menu_bar::build_id_text(env!("YUI_GIT_HASH"), env!("YUI_GIT_DIRTY") == "1");
+    for lang in [Lang::En, Lang::Ja] {
+        let mut app = Yui {
+            lang,
+            ..Yui::default()
+        };
+        let _ = app.update(Message::MenuAction(MenuAction::HelpAbout));
+        assert_dialog_fits(
+            &app,
+            &[
+                (
+                    i18n::about_version_label(lang, env!("CARGO_PKG_VERSION")),
+                    13.0,
+                ),
+                (i18n::about_build_label(lang, &build), 12.0),
+                (tr(lang, Msg::AboutReleaseScheme).to_string(), 12.0),
+                (tr(lang, Msg::AboutLicense).to_string(), 12.0),
+                ("  OK  ".to_string(), 13.0),
+            ],
+        );
+        // 説明の文は、英語では 2 行に折り返してよい。画面にあることだけを確かめる
+        assert!(visible(&app, tr(lang, Msg::AboutDescription)));
+        shot(&app, &format!("about-{lang:?}"));
+    }
+}
+
+#[test]
+fn test_controls_dialog_does_not_wrap_and_scrolls_to_the_end_in_both_languages() {
+    use crate::i18n::{Lang, Msg, tr};
+    use crate::menu_bar::CONTROL_SECTIONS;
+    for lang in [Lang::En, Lang::Ja] {
+        let mut app = app_with_structure();
+        app.lang = lang;
+        app.window_size = iced::Size::new(1024.0, 768.0);
+        let _ = app.update(Message::MenuAction(MenuAction::HelpControls));
+        shot(&app, &format!("controls-{lang:?}"));
+
+        let _gpu = crate::test_gpu::lock();
+        let mut ui =
+            iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+        let found = texts(&mut ui);
+        let mut labels = vec![(tr(lang, Msg::MouseAndKeyboardTitle), 20.0)];
+        for &(heading, rows) in CONTROL_SECTIONS {
+            labels.push((tr(lang, heading), 13.0));
+            for &(keys, action) in rows {
+                labels.push((tr(lang, keys), 12.0));
+                labels.push((tr(lang, action), 12.0));
+            }
+        }
+        for (label, size) in labels {
+            let matched: Vec<_> = found.iter().filter(|t| t.0 == label).collect();
+            assert!(!matched.is_empty(), "'{label}' is in the dialog ({lang:?})");
+            for (_, bounds, visible_bounds) in matched {
+                assert!(
+                    bounds.height < size * 1.3 + 0.5,
+                    "'{label}' wraps ({lang:?}): {bounds:?}"
+                );
+                // 見えている行は、横に切れていない（縦は、スクロールの端で切れてよい）
+                assert!(
+                    visible_bounds.is_none_or(|v| v.width >= bounds.width - 0.5),
+                    "'{label}' is cut off ({lang:?}): {bounds:?} {visible_bounds:?}"
+                );
+            }
+        }
+
+        // 下まで回すと、最後の行と OK ボタンの全体が見える
+        let last = tr(lang, Msg::ActionScrollHistory);
+        ui.point_at(iced::Point::new(512.0, 384.0));
+        let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -5000.0 },
+        })]);
+        let found = texts(&mut ui);
+        for label in [last, "  OK  "] {
+            assert!(
+                found
+                    .iter()
+                    .any(|t| t.0 == label && t.2.is_some_and(|v| v.height >= t.1.height - 0.5)),
+                "'{label}' can be reached ({lang:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_cube_card_switches_languages_and_fits() {
+    use crate::i18n::{self, Lang, Msg, tr};
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/tests/data/orbitals.cube"
+    ))
+    .unwrap();
+    let set = std::sync::Arc::new(yui_core::cube_iso::CubeSet::parse(&text).unwrap());
+    let mut app = Yui::default();
+    let _ = app.update(Message::CubeOpened(Ok(Some((
+        "orbitals.cube".into(),
+        set,
+        None,
+    )))));
+    for lang in [Lang::En, Lang::Ja] {
+        app.lang = lang;
+        // 計算が終わる前は、読み込み中
+        if app.cube.as_ref().is_some_and(|c| c.shown.is_none()) {
+            assert!(visible(&app, tr(lang, Msg::Loading)));
+        }
+    }
+    let cube = app.cube.as_ref().unwrap();
+    let job = crate::cube_view::CubeJob {
+        set: cube.set.clone(),
+        dataset: 0,
+        grid: None,
+        isolevel: None,
+    };
+    let _ = app.update(Message::CubeJobDone(crate::cube_view::run_job(job)));
+    for lang in [Lang::En, Lang::Ja] {
+        app.lang = lang;
+        let mut labels: Vec<(String, f32)> = [
+            Msg::IsolevelLabel,
+            Msg::PositiveColorLabel,
+            Msg::NegativeColorLabel,
+            Msg::OpacityLabel,
+        ]
+        .iter()
+        .map(|&m| (tr(lang, m).to_string(), 12.0))
+        .collect();
+        labels.push((i18n::orbital_label(lang, 1, 1, 2), 11.0));
+        assert_dialog_fits(&app, &labels);
+        shot(&app, &format!("cube_card-{lang:?}"));
+    }
+}
+
+#[test]
+fn test_plot_tabs_switch_languages() {
+    use crate::i18n::{Lang, Msg, tr};
+    use crate::pane_view::PlotKind;
+    for (kind, msg) in [
+        (PlotKind::Ramachandran, Msg::NoResiduesToPlot),
+        (PlotKind::Pytools, Msg::NoPlotOpen),
+    ] {
+        for lang in [Lang::En, Lang::Ja] {
+            let mut app = Yui {
+                lang,
+                ..Yui::default()
+            };
+            let _ = app.update(Message::MenuAction(MenuAction::ViewOpenPlot(kind)));
+            assert!(visible(&app, tr(lang, msg)), "{kind:?} {lang:?}");
+        }
+    }
 }
 
 #[test]

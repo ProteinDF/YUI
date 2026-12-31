@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
-use crate::canvas::{CanvasAction, CanvasOptions};
+use crate::canvas::{CanvasAction, CanvasOptions, dialog_label_width};
+use crate::i18n::{Lang, Msg, tr};
 
 use crate::viewport::scene::style_layers;
 use yui_core::state::{AppState, CameraState};
@@ -59,19 +60,24 @@ impl SvgOptions {
 /// 書き出しのダイアログ（形と構図を選んで、「Export...」で保存先の選択へ進む）
 pub fn view_svg_dialog<'a, Message: Clone + 'a>(
     options: SvgOptions,
+    lang: Lang,
     on_action: impl Fn(SvgDialogAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
-    let mut body = column![text("Export Image (SVG)").size(14)].spacing(10);
-    for r in crate::canvas::view_canvas_rows(options.canvas, crate::canvas::chip, move |a| {
+    let mut body = column![text(tr(lang, Msg::DialogExportSvg)).size(14)].spacing(10);
+    for r in crate::canvas::view_canvas_rows(options.canvas, lang, crate::canvas::chip, move |a| {
         on_action(SvgDialogAction::Canvas(a))
     }) {
         body = body.push(r);
     }
     // 形が Custom のときは、指定の幅と高さを使うので、幅の候補は出さない
     if options.canvas.shape != crate::canvas::CanvasShape::Custom {
-        let mut widths = row![text("Width").size(12).width(Length::Fixed(80.0))]
-            .spacing(6)
-            .align_y(Alignment::Center);
+        let mut widths = row![
+            text(tr(lang, Msg::Width))
+                .size(12)
+                .width(dialog_label_width(lang))
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
         for w in WIDTH_PRESETS {
             widths = widths.push(crate::canvas::chip(
                 format!("{w} px"),
@@ -84,11 +90,11 @@ pub fn view_svg_dialog<'a, Message: Clone + 'a>(
     let card = container(
         body.push(
             row![
-                button(text("Export...").size(12))
+                button(text(tr(lang, Msg::ExportEllipsis)).size(12))
                     .padding([4, 12])
                     .style(crate::ui_style::accent_button)
                     .on_press(on_action(SvgDialogAction::Export)),
-                button(text("Cancel").size(12))
+                button(text(tr(lang, Msg::Cancel)).size(12))
                     .padding([4, 12])
                     .style(crate::ui_style::secondary_button)
                     .on_press(on_action(SvgDialogAction::Cancel)),
@@ -246,11 +252,12 @@ pub(crate) fn render_view_svg(
 
 /// 保存ダイアログを開いて、SVG を書き出す。キャンセルは `Ok(None)`。
 pub async fn save_svg_file(
+    lang: Lang,
     suggested_name: Option<String>,
     svg: String,
 ) -> Result<Option<(String, Option<PathBuf>)>, String> {
     let dialog = rfd::AsyncFileDialog::new()
-        .add_filter("SVG Image (*.svg)", &["svg"])
+        .add_filter(tr(lang, Msg::FilterSvg), &["svg"])
         .set_file_name(suggested_name.unwrap_or_else(|| "view.svg".to_string()));
     let Some(handle) = dialog.save_file().await else {
         return Ok(None);
@@ -498,6 +505,6 @@ mod tests {
         o.apply(SvgDialogAction::Export);
         o.apply(SvgDialogAction::Cancel);
         assert_eq!(o, before);
-        let _: Element<'_, SvgDialogAction> = view_svg_dialog(o, |a| a);
+        let _: Element<'_, SvgDialogAction> = view_svg_dialog(o, Lang::Ja, |a| a);
     }
 }

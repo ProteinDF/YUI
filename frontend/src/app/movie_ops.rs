@@ -104,7 +104,7 @@ impl Yui {
                 Task::none()
             }
             MovieDialogAction::ChooseMotionFile => Task::perform(
-                crate::movie_export::open_motion_dialog(),
+                crate::movie_export::open_motion_dialog(self.lang),
                 Message::MovieMotionOpened,
             ),
             MovieDialogAction::Start => {
@@ -182,7 +182,7 @@ impl Yui {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     Task::perform(
-                        crate::movie_export::choose_folder(),
+                        crate::movie_export::choose_folder(self.lang),
                         Message::MovieFolderChosen,
                     )
                 }
@@ -487,7 +487,7 @@ impl Yui {
             zip.len() / (1024 * 1024)
         )));
         Task::perform(
-            crate::movie_export::save_zip(zip, name),
+            crate::movie_export::save_zip(self.lang, zip, name),
             Message::MovieZipSaved,
         )
     }

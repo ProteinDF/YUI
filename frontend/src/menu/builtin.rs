@@ -12,10 +12,10 @@ use super::model::*;
 use crate::PaneKind;
 use crate::app::Message;
 use crate::context_menu::ContextMenuAction;
-use crate::i18n::{self, LanguageSetting, Msg, tr};
+use crate::i18n::{self, Lang, LanguageSetting, Msg, tr};
 use crate::menu_bar::MenuAction;
 use crate::representation_inspector::RepContextMenuAction;
-use crate::structure_tree::TreeContextMenuAction;
+use crate::structure_tree::{TreeContextMenuAction, TreeContextTarget};
 
 #[derive(Deserialize)]
 struct BackgroundArgs {
@@ -776,41 +776,42 @@ fn register_viewport_context_menu(menus: &mut MenuRegistry) {
         let residue = t
             .residue_id
             .map(|rid| json!({ "chain_id": t.chain_id, "residue_id": rid }));
+        let s = |msg: Msg| tr(ctx.lang, msg);
 
         let mut select = vec![action(
-            "Select Atom",
+            s(Msg::SelectAtom),
             CommandInvocation::new("viewport.select_atom", atom.clone()),
             ItemStyle::ACTION_12,
         )];
         let mut named = vec![action(
-            "Save Atom as Named Selection",
+            s(Msg::SaveAtomAsNamedSelection),
             CommandInvocation::new("viewport.save_atom_as_named_selection", atom.clone()),
             ItemStyle::WIDE_11,
         )];
         if let Some(res) = residue {
             select.push(action(
-                "Select Residue",
+                s(Msg::SelectResidue),
                 CommandInvocation::new("viewport.select_residue", res.clone()),
                 ItemStyle::ACTION_12,
             ));
             named.push(action(
-                "Save Residue as Named Selection",
+                s(Msg::SaveResidueAsNamedSelection),
                 CommandInvocation::new("viewport.save_residue_as_named_selection", res),
                 ItemStyle::WIDE_11,
             ));
         }
 
         vec![
-            header("Object Menu", t.summary_label()),
+            header(s(Msg::ObjectMenu), t.summary_label()),
             row(6, select),
             column(4, named),
             action(
-                "Hide Atom",
+                s(Msg::HideAtom),
                 CommandInvocation::new("viewport.hide_atom", atom.clone()),
                 ItemStyle::ACTION_12,
             ),
             section(
-                "Show As:",
+                s(Msg::ShowAs),
                 vec![vec![
                     show_as_chip(
                         "Ball & Stick",
@@ -833,28 +834,28 @@ fn register_viewport_context_menu(menus: &mut MenuRegistry) {
                 ]],
             ),
             section(
-                "Color By:",
+                s(Msg::ColorBy),
                 vec![vec![
                     color_by_chip(
-                        "Element",
+                        s(Msg::Element),
                         "viewport.color_by",
                         atom.clone(),
                         ColorScheme::Element,
                     ),
                     color_by_chip(
-                        "Chain",
+                        s(Msg::Chain),
                         "viewport.color_by",
                         atom.clone(),
                         ColorScheme::Chain,
                     ),
                     color_by_chip(
-                        "Residue",
+                        s(Msg::Residue),
                         "viewport.color_by",
                         atom.clone(),
                         ColorScheme::Residue,
                     ),
                     color_by_chip(
-                        "Uniform (Yellow)",
+                        s(Msg::UniformYellow),
                         "viewport.color_by",
                         atom.clone(),
                         ColorScheme::Uniform(YELLOW),
@@ -871,30 +872,31 @@ fn register_tree_context_menu(menus: &mut MenuRegistry) {
             return Vec::new();
         };
         let none = json!({});
+        let s = |msg: Msg| tr(ctx.lang, msg);
         vec![
-            header("Tree Node Menu", t.label.clone()),
+            header(s(Msg::TreeNodeMenu), tree_node_title(ctx.lang, t)),
             row(
                 6,
                 vec![
                     action(
-                        "Select / Highlight",
+                        s(Msg::SelectAndHighlight),
                         CommandInvocation::plain("tree.select"),
                         ItemStyle::ACTION_11,
                     ),
                     action(
-                        "Hide",
+                        s(Msg::Hide),
                         CommandInvocation::plain("tree.hide"),
                         ItemStyle::ACTION_11,
                     ),
                 ],
             ),
             action(
-                "Save as Named Selection",
+                s(Msg::SaveAsNamedSelection),
                 CommandInvocation::plain("tree.save_as_named_selection"),
                 ItemStyle::WIDE_11,
             ),
             section(
-                "Show As:",
+                s(Msg::ShowAs),
                 vec![vec![
                     show_as_chip(
                         "Ball & Stick",
@@ -917,23 +919,28 @@ fn register_tree_context_menu(menus: &mut MenuRegistry) {
                 ]],
             ),
             section(
-                "Color By:",
+                s(Msg::ColorBy),
                 vec![vec![
                     color_by_chip(
-                        "Element",
+                        s(Msg::Element),
                         "tree.color_by",
                         none.clone(),
                         ColorScheme::Element,
                     ),
-                    color_by_chip("Chain", "tree.color_by", none.clone(), ColorScheme::Chain),
                     color_by_chip(
-                        "Residue",
+                        s(Msg::Chain),
+                        "tree.color_by",
+                        none.clone(),
+                        ColorScheme::Chain,
+                    ),
+                    color_by_chip(
+                        s(Msg::Residue),
                         "tree.color_by",
                         none.clone(),
                         ColorScheme::Residue,
                     ),
                     color_by_chip(
-                        "Uniform",
+                        s(Msg::Uniform),
                         "tree.color_by",
                         none.clone(),
                         ColorScheme::Uniform(YELLOW),
@@ -942,6 +949,27 @@ fn register_tree_context_menu(menus: &mut MenuRegistry) {
             ),
         ]
     });
+}
+
+/// 構造ツリーのメニューの見出しに出す、ノードの名前。
+///
+/// `TreeContextTarget::label` はアクションやステータスバーにも使う英語の名前なので、表示だけを訳す。
+/// 訳すのはモデルと鎖の行で、残基と原子の名前はそのまま出す。
+fn tree_node_title(lang: Lang, target: &TreeContextTarget) -> String {
+    let translated = if target.key.starts_with("m:") {
+        target
+            .label
+            .strip_prefix("Model ")
+            .map(|key| i18n::model_node_label(lang, key))
+    } else if target.key.starts_with("c:") {
+        target
+            .label
+            .strip_prefix("Chain ")
+            .map(|key| i18n::chain_node_label(lang, key))
+    } else {
+        None
+    };
+    translated.unwrap_or_else(|| target.label.clone())
 }
 
 fn register_file_context_menu(menus: &mut MenuRegistry) {
@@ -954,10 +982,10 @@ fn register_file_context_menu(menus: &mut MenuRegistry) {
             .and_then(|f| f.to_str())
             .unwrap_or(&t.path)
             .to_string();
-        let mut items = vec![header("Open with", name)];
+        let mut items = vec![header(tr(ctx.lang, Msg::OpenWith), name)];
         items.extend(t.handlers.iter().map(|h| {
             action(
-                h.label(),
+                h.label(ctx.lang),
                 CommandInvocation::new(
                     "file.open_with",
                     json!({ "path": t.path, "handler": h.id() }),
@@ -975,13 +1003,14 @@ fn register_representation_context_menu(menus: &mut MenuRegistry) {
             return Vec::new();
         };
         let idx = json!({ "index": t.index });
-        let vis_label = if t.visible {
-            "Hide Representation"
+        let s = |msg: Msg| tr(ctx.lang, msg);
+        let vis_label = s(if t.visible {
+            Msg::HideRepresentation
         } else {
-            "Show Representation"
-        };
+            Msg::ShowRepresentation
+        });
         vec![
-            header("Representation Menu", t.id.clone()),
+            header(s(Msg::RepresentationMenu), t.id.clone()),
             row(
                 6,
                 vec![
@@ -991,14 +1020,14 @@ fn register_representation_context_menu(menus: &mut MenuRegistry) {
                         ItemStyle::ACTION_11,
                     ),
                     action(
-                        "Delete",
+                        s(Msg::Delete),
                         CommandInvocation::new("representation.delete", idx.clone()),
                         ItemStyle::DANGER_11,
                     ),
                 ],
             ),
             section(
-                "Show As:",
+                s(Msg::ShowAs),
                 vec![
                     vec![
                         show_as_chip(
@@ -1043,23 +1072,23 @@ fn register_representation_context_menu(menus: &mut MenuRegistry) {
                 ],
             ),
             section(
-                "Color By:",
+                s(Msg::ColorBy),
                 vec![
                     vec![
                         color_by_chip(
-                            "Element",
+                            s(Msg::Element),
                             "representation.color_by",
                             idx.clone(),
                             ColorScheme::Element,
                         ),
                         color_by_chip(
-                            "Chain",
+                            s(Msg::Chain),
                             "representation.color_by",
                             idx.clone(),
                             ColorScheme::Chain,
                         ),
                         color_by_chip(
-                            "Residue",
+                            s(Msg::Residue),
                             "representation.color_by",
                             idx.clone(),
                             ColorScheme::Residue,
@@ -1067,13 +1096,13 @@ fn register_representation_context_menu(menus: &mut MenuRegistry) {
                     ],
                     vec![
                         color_by_chip(
-                            "Secondary Structure",
+                            s(Msg::ColorBySecondaryStructure),
                             "representation.color_by",
                             idx.clone(),
                             ColorScheme::SecondaryStructure,
                         ),
                         color_by_chip(
-                            "Uniform (Yellow)",
+                            s(Msg::UniformYellow),
                             "representation.color_by",
                             idx.clone(),
                             ColorScheme::Uniform(YELLOW),
@@ -1330,6 +1359,118 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_context_menus_show_japanese_and_run_the_same_commands() {
+        use crate::file_open_dispatch::{FileOpenHandler, OpenWithTarget};
+        let (commands, menus) = registries();
+        let tree = |key: &str, label: &str| {
+            MenuTarget::TreeNode(crate::structure_tree::TreeContextTarget {
+                key: key.to_string(),
+                label: label.to_string(),
+                selector: yui_core::selector::Selector::All,
+            })
+        };
+        let rep = |visible| {
+            MenuTarget::Representation(crate::representation_inspector::RepContextTarget {
+                index: 3,
+                id: "rep_3".to_string(),
+                kind: yui_core::RepresentationKind::Cartoon,
+                visible,
+            })
+        };
+        let build = |loc: &str, target: MenuTarget, lang| {
+            menus.build(
+                loc,
+                &MenuContext {
+                    lang,
+                    target: Some(target),
+                    ..all_shown()
+                },
+            )
+        };
+        let file = MenuTarget::File(OpenWithTarget {
+            path: "x/run.xyz".to_string(),
+            handlers: vec![
+                FileOpenHandler::Trajectory,
+                FileOpenHandler::StructureViewer,
+                FileOpenHandler::WorkspaceStateImport,
+                FileOpenHandler::TextEditor,
+            ],
+        });
+        let cases = [
+            (
+                location::CONTEXT_VIEWPORT,
+                atom_target(true),
+                vec![
+                    "header: オブジェクトのメニュー / A/ALA:15.CA (#42)",
+                    "row6{ 原子を選択 | 残基を選択 }",
+                    "col4{ 原子を名前付き選択として保存 | 残基を名前付き選択として保存 }",
+                    "原子を隠す",
+                    "col3{ # 表示: | row4{ Ball & Stick | Spacefill | Cartoon } }",
+                    "col3{ # 色分け: | row4{ 元素 | 鎖 | 残基 | 単色 (黄) } }",
+                ],
+            ),
+            (
+                location::CONTEXT_STRUCTURE_TREE,
+                tree("c:1:A", "Chain A"),
+                vec![
+                    "header: ツリー項目のメニュー / 鎖 A",
+                    "row6{ 選択して強調 | 隠す }",
+                    "名前付き選択として保存",
+                    "col3{ # 表示: | row4{ Ball & Stick | Spacefill | Cartoon } }",
+                    "col3{ # 色分け: | row4{ 元素 | 鎖 | 残基 | 単色 } }",
+                ],
+            ),
+            (
+                location::CONTEXT_REPRESENTATION,
+                rep(true),
+                vec![
+                    "header: 表示形式のメニュー / rep_3",
+                    "row6{ 表示形式を隠す | 削除 }",
+                    "col3{ # 表示: | row4{ Ball & Stick | Cartoon | Spacefill } | row4{ Licorice | Line | Surface } }",
+                    "col3{ # 色分け: | row4{ 元素 | 鎖 | 残基 } | row4{ 二次構造 | 単色 (黄) } }",
+                ],
+            ),
+            (
+                location::CONTEXT_FILE,
+                file,
+                vec![
+                    "header: 開き方 / run.xyz",
+                    "軌跡 (XYZ)",
+                    "構造ビューアー",
+                    "ワークスペースの状態",
+                    "テキストエディター",
+                ],
+            ),
+        ];
+        for (loc, target, expected) in cases {
+            let ja = build(loc, target.clone(), Lang::Ja);
+            assert_eq!(describe(&ja), expected);
+            // 表示名が違っても、実行するコマンドは同じ
+            let messages = |items: &[MenuItem]| -> Vec<String> {
+                resolved(&commands, items)
+                    .into_iter()
+                    .map(|(_, m)| m)
+                    .collect()
+            };
+            assert_eq!(messages(&ja), messages(&build(loc, target, Lang::En)));
+        }
+
+        let hidden = build(location::CONTEXT_REPRESENTATION, rep(false), Lang::Ja);
+        assert_eq!(describe(&hidden)[1], "row6{ 表示形式を表示する | 削除 }");
+        // モデルの行は訳し、残基の行の名前はそのまま出す
+        for (key, label, shown) in [
+            ("m:1", "Model 1", "モデル 1"),
+            ("r:1:A:15", "ALA:15", "ALA:15"),
+        ] {
+            let items = build(location::CONTEXT_STRUCTURE_TREE, tree(key, label), Lang::Ja);
+            assert_eq!(
+                describe(&items)[0],
+                format!("header: ツリー項目のメニュー / {shown}")
+            );
         }
     }
 

@@ -15,7 +15,8 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::camera_anim::{ROCK_AMPLITUDE_DEG, ROCK_PERIOD_S, rock_offset_deg};
-use crate::canvas::{CanvasAction, CanvasOptions};
+use crate::canvas::{CanvasAction, CanvasOptions, dialog_label_width};
+use crate::i18n::{self, Lang, Msg, tr};
 use crate::motion::{Motion, parse_motion};
 use crate::stereo::{StereoAction, StereoMode, StereoOptions};
 use crate::viewport::camera::orbit_camera;
@@ -449,19 +450,19 @@ pub async fn render_frame_stereo_to_file(
 
 /// 保存先のフォルダをダイアログで選ぶ。キャンセルは `Ok(None)`。
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn choose_folder() -> Result<Option<PathBuf>, String> {
+pub async fn choose_folder(lang: Lang) -> Result<Option<PathBuf>, String> {
     Ok(rfd::AsyncFileDialog::new()
-        .set_title("Choose a folder for the frames")
+        .set_title(tr(lang, Msg::ChooseFolderForFrames))
         .pick_folder()
         .await
         .map(|h| h.path().to_path_buf()))
 }
 
 /// 動きのファイルを選ぶダイアログ。ファイル名と中身の文字列を返す（キャンセルは `None`）。
-pub async fn open_motion_dialog() -> Result<Option<(String, String)>, String> {
+pub async fn open_motion_dialog(lang: Lang) -> Result<Option<(String, String)>, String> {
     let Some(handle) = rfd::AsyncFileDialog::new()
-        .set_title("Choose a motion file")
-        .add_filter("motion file (YAML)", &["yaml", "yml"])
+        .set_title(tr(lang, Msg::ChooseMotionFileTitle))
+        .add_filter(tr(lang, Msg::FilterMotionFile), &["yaml", "yml"])
         .pick_file()
         .await
     else {
@@ -475,9 +476,13 @@ pub async fn open_motion_dialog() -> Result<Option<(String, String)>, String> {
 
 /// 溜めた PNG の zip を、ブラウザにダウンロードさせる。戻りは、ファイル名（取り消しなら `None`）。
 #[cfg(target_arch = "wasm32")]
-pub async fn save_zip(zip: Vec<u8>, file_name: String) -> Result<Option<String>, String> {
+pub async fn save_zip(
+    lang: Lang,
+    zip: Vec<u8>,
+    file_name: String,
+) -> Result<Option<String>, String> {
     let Some(handle) = rfd::AsyncFileDialog::new()
-        .add_filter("ZIP archive (*.zip)", &["zip"])
+        .add_filter(tr(lang, Msg::FilterZip), &["zip"])
         .set_file_name(file_name)
         .save_file()
         .await
@@ -507,6 +512,7 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
     options: MovieOptions,
     playback_frames: usize,
     motion: &MotionState,
+    lang: Lang,
     on_action: impl Fn(MovieDialogAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let chip = |label: String, selected: bool, action: Option<MovieDialogAction>| {
@@ -518,28 +524,28 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
             None => b,
         }
     };
-    let label = |s: &'static str| text(s).size(12).width(Length::Fixed(80.0));
+    let label = |s: &'static str| text(s).size(12).width(dialog_label_width(lang));
 
     let can_play = playback_frames >= 2;
     let source = row![
-        label("Motion"),
+        label(tr(lang, Msg::MotionLabel)),
         chip(
-            "Spin".to_string(),
+            tr(lang, Msg::Spin).to_string(),
             options.source == MovieSource::Spin,
             Some(MovieDialogAction::SetSource(MovieSource::Spin))
         ),
         chip(
-            "Rock".to_string(),
+            tr(lang, Msg::Rock).to_string(),
             options.source == MovieSource::Rock,
             Some(MovieDialogAction::SetSource(MovieSource::Rock))
         ),
         chip(
-            format!("Frames ({playback_frames})"),
+            i18n::movie_frames_label(lang, playback_frames),
             options.source == MovieSource::Playback,
             can_play.then_some(MovieDialogAction::SetSource(MovieSource::Playback))
         ),
         chip(
-            "Motion file".to_string(),
+            tr(lang, Msg::MotionFile).to_string(),
             options.source == MovieSource::Motion,
             motion
                 .motion()
@@ -552,19 +558,20 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
 
     // 動きのファイルを選ぶ行と、読み込みの結果
     let motion_note = match motion {
-        MotionState::None => "No file chosen.".to_string(),
-        MotionState::Loaded { name, motion } => format!(
-            "{name}: {} frames, {:.1} s at {} fps",
+        MotionState::None => tr(lang, Msg::NoFileChosen).to_string(),
+        MotionState::Loaded { name, motion } => i18n::motion_summary_label(
+            lang,
+            name,
             motion.frame_count(),
-            motion.total_seconds(),
-            motion.fps
+            motion.total_seconds().into(),
+            motion.fps,
         ),
         MotionState::Failed { name, error } if name.is_empty() => format!("Error: {error}"),
         MotionState::Failed { name, error } => format!("{name}: {error}"),
     };
     let motion_file = row![
-        label("File"),
-        button(text("Choose file...").size(12))
+        label(tr(lang, Msg::FileLabel)),
+        button(text(tr(lang, Msg::ChooseFile)).size(12))
             .padding([3, 10])
             .style(crate::ui_style::secondary_button)
             .on_press(on_action(MovieDialogAction::ChooseMotionFile)),
@@ -575,7 +582,7 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
 
     // 動きのファイルでは、1 秒あたりの枚数と長さはファイルが決める
     let from_file = options.source == MovieSource::Motion;
-    let mut fps = row![label("Frame rate")]
+    let mut fps = row![label(tr(lang, Msg::FrameRate))]
         .spacing(6)
         .align_y(Alignment::Center);
     for v in FPS_PRESETS {
@@ -585,20 +592,24 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
             (!from_file).then_some(MovieDialogAction::SetFps(v)),
         ));
     }
-    let mut seconds = row![label("Length")].spacing(6).align_y(Alignment::Center);
+    let mut seconds = row![label(tr(lang, Msg::Length))]
+        .spacing(6)
+        .align_y(Alignment::Center);
     for v in SECONDS_PRESETS {
         seconds = seconds.push(chip(
-            format!("{v} s"),
+            i18n::seconds_label(lang, v),
             options.seconds == v,
             (options.source != MovieSource::Playback && !from_file)
                 .then_some(MovieDialogAction::SetSeconds(v)),
         ));
     }
     let canvas_rows =
-        crate::canvas::view_canvas_rows(options.canvas, crate::canvas::chip, move |a| {
+        crate::canvas::view_canvas_rows(options.canvas, lang, crate::canvas::chip, move |a| {
             on_action(MovieDialogAction::Canvas(a))
         });
-    let mut width = row![label("Width")].spacing(6).align_y(Alignment::Center);
+    let mut width = row![label(tr(lang, Msg::Width))]
+        .spacing(6)
+        .align_y(Alignment::Center);
     for v in WIDTH_PRESETS {
         width = width.push(chip(
             format!("{v} px"),
@@ -606,13 +617,13 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
             Some(MovieDialogAction::SetWidth(v)),
         ));
     }
-    let mut smoothing = row![label("Smoothing")]
+    let mut smoothing = row![label(tr(lang, Msg::Smoothing))]
         .spacing(6)
         .align_y(Alignment::Center);
     for v in SMOOTHING_PRESETS {
         smoothing = smoothing.push(chip(
             if v == 1 {
-                "Off".to_string()
+                tr(lang, Msg::Off).to_string()
             } else {
                 format!("{v}x")
             },
@@ -623,12 +634,12 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
     let mp4 = row![
         label("MP4"),
         chip(
-            "Make with ffmpeg".to_string(),
+            tr(lang, Msg::MakeWithFfmpeg).to_string(),
             options.make_mp4,
             Some(MovieDialogAction::SetMakeMp4(true))
         ),
         chip(
-            "Frames only".to_string(),
+            tr(lang, Msg::FramesOnly).to_string(),
             !options.make_mp4,
             Some(MovieDialogAction::SetMakeMp4(false))
         ),
@@ -638,7 +649,7 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
 
     let frames = options.frame_count(playback_frames, motion.motion().map(|m| m.as_ref()));
     let mut body = column![
-        text("Export Animation").size(14),
+        text(tr(lang, Msg::DialogExportAnimation)).size(14),
         source,
         motion_file,
         fps,
@@ -655,20 +666,15 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
     // ブラウザ版は、フォルダにも ffmpeg にも頼れないので、PNG を zip にまとめてダウンロードさせる
     let web = cfg!(target_arch = "wasm32");
     let note = if web {
-        format!(
-            "{frames} PNG frames are kept in memory and downloaded as one zip when they are all drawn (the limit is {} MB; use a smaller width or fewer frames if it is exceeded). To make a video, run ffmpeg on the unzipped frames. Do not use the window while it runs.",
-            WEB_MAX_FRAME_BYTES / (1024 * 1024)
-        )
+        i18n::movie_note_web(lang, frames, WEB_MAX_FRAME_BYTES / (1024 * 1024))
     } else {
-        format!(
-            "{frames} frames of PNG go to a folder you choose; the MP4 needs ffmpeg on the PATH. Do not use the window while it runs."
-        )
+        i18n::movie_note_desktop(lang, frames)
     };
     let mut body = body.push(smoothing);
     if !web {
         body = body.push(mp4);
     }
-    for r in crate::stereo::view_stereo_rows(options.stereo, crate::canvas::chip, move |a| {
+    for r in crate::stereo::view_stereo_rows(options.stereo, lang, crate::canvas::chip, move |a| {
         on_action(MovieDialogAction::Stereo(a))
     }) {
         body = body.push(r);
@@ -676,11 +682,11 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
     let card = container(
         body.push(text(note).size(11)).push(
             row![
-                button(text(if web { "Start" } else { "Choose folder..." }).size(12))
+                button(text(tr(lang, if web { Msg::Start } else { Msg::ChooseFolder })).size(12))
                     .padding([4, 12])
                     .style(crate::ui_style::accent_button)
                     .on_press(on_action(MovieDialogAction::Start)),
-                button(text("Cancel").size(12))
+                button(text(tr(lang, Msg::Cancel)).size(12))
                     .padding([4, 12])
                     .style(crate::ui_style::secondary_button)
                     .on_press(on_action(MovieDialogAction::Cancel)),
@@ -820,8 +826,8 @@ mod tests {
         o.apply(MovieDialogAction::Cancel);
         assert_eq!(o, before);
         let none = MotionState::None;
-        let _: Element<'_, MovieDialogAction> = view_movie_dialog(o, 20, &none, |a| a);
-        let _: Element<'_, MovieDialogAction> = view_movie_dialog(o, 1, &none, |a| a);
+        let _: Element<'_, MovieDialogAction> = view_movie_dialog(o, 20, &none, Lang::En, |a| a);
+        let _: Element<'_, MovieDialogAction> = view_movie_dialog(o, 1, &none, Lang::Ja, |a| a);
         let good = MotionState::from_text(
             "turn.yaml".to_string(),
             "schema: yui-motion/1\nfps: 10\nsteps: [{wait: 1}]",
@@ -840,7 +846,8 @@ mod tests {
                 error: "x".into(),
             },
         ] {
-            let _: Element<'_, MovieDialogAction> = view_movie_dialog(motion_o, 1, state, |a| a);
+            let _: Element<'_, MovieDialogAction> =
+                view_movie_dialog(motion_o, 1, state, Lang::Ja, |a| a);
         }
     }
 }
