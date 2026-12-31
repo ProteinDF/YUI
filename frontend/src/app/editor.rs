@@ -872,14 +872,15 @@ mod tests {
 
     #[test]
     fn test_quit_dialog_detail_truncates_long_lists() {
+        use crate::i18n::Lang;
         use crate::text_editor_pane::quit_dialog_detail;
         let few = vec!["a.txt".to_string(), "b.txt".to_string()];
-        let text = quit_dialog_detail(&few);
+        let text = quit_dialog_detail(&few, Lang::En);
         assert!(text.contains("• a.txt") && text.contains("• b.txt"));
         assert!(!text.contains("more"));
 
         let many: Vec<String> = (1..=11).map(|i| format!("f{i}.txt")).collect();
-        let text = quit_dialog_detail(&many);
+        let text = quit_dialog_detail(&many, Lang::En);
         assert!(text.contains("• f8.txt"));
         assert!(!text.contains("f9.txt"));
         assert!(text.contains("…and 3 more"));

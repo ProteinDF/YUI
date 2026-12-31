@@ -10,6 +10,7 @@ use iced::widget::{Space, button, column, container, mouse_area, row, scrollable
 use iced::{Alignment, Border, Element, Length, Padding};
 use yui_core::interaction::InteractionKind;
 use yui_core::representation::{ColorScheme, Representation, RepresentationKind};
+use yui_core::selector::Selector;
 
 /// Representationインスペクターから発行されるアクション
 #[derive(Debug, Clone, PartialEq)]
@@ -212,6 +213,29 @@ pub fn view_representation_inspector<'a, Message: Clone + 'a>(
         .into()
 }
 
+/// 表示形式のボタンの文字。表示方法の名前はどの言語でも英語で、相互作用だけは訳す
+fn kind_button_label(lang: Lang, kind: RepresentationKind) -> &'static str {
+    match kind {
+        RepresentationKind::BallAndStick => "Ball&Stick",
+        RepresentationKind::Cartoon => "Cartoon",
+        RepresentationKind::Cpk => "Spacefill",
+        RepresentationKind::Licorice => "Licorice",
+        RepresentationKind::Line => "Line",
+        RepresentationKind::Surface => "Surface",
+        RepresentationKind::Interaction => tr(lang, Msg::Interactions),
+    }
+}
+
+/// 「選択:」の値。英語は今の表示（`Debug`）のまま、日本語は名前付き選択の要約と同じ書き方にする
+fn selection_value(lang: Lang, selector: &Selector) -> String {
+    match (lang, selector) {
+        (Lang::En, _) => format!("{selector:?}"),
+        // 要約では「すべての原子」だが、ここは「選択:」の後ろなので短くする
+        (Lang::Ja, Selector::All) => tr(lang, Msg::AllModels).to_string(),
+        (Lang::Ja, _) => crate::named_selections::format_selector_summary(selector, lang),
+    }
+}
+
 /// 単一 Representation カードの描画
 fn render_representation_card<'a, Message: Clone + 'a>(
     index: usize,
@@ -268,10 +292,11 @@ fn render_representation_card<'a, Message: Clone + 'a>(
     .spacing(4);
 
     // 2行目: Selection 要約
+    let selection = selection_value(lang, &rep.selection);
     let sel_summary = if rep.hides_atoms {
-        i18n::hides_atoms_label(lang, &format!("{:?}", rep.selection))
+        i18n::hides_atoms_label(lang, &selection)
     } else {
-        format!("{:?}", rep.selection)
+        selection
     };
     let sel_row = row![
         text(tr(lang, Msg::SelectionLabel))
@@ -283,9 +308,9 @@ fn render_representation_card<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     // 3行目: Kind 選択ボタン群
-    let kind_btn = |k: RepresentationKind, label: &'static str| {
+    let kind_btn = |k: RepresentationKind| {
         let is_active = rep.kind == k;
-        button(text(label).size(10))
+        button(text(kind_button_label(lang, k)).size(10))
             .padding(Padding::from([1, 4]))
             .style(move |_theme, status| {
                 if is_active {
@@ -317,30 +342,26 @@ fn render_representation_card<'a, Message: Clone + 'a>(
             }))
     };
 
-    // 表示方法の名前は、どの言語でも英語のまま。相互作用だけは訳す
-    let kind_name = if lang == Lang::Ja && rep.kind == RepresentationKind::Interaction {
-        tr(lang, Msg::Interactions).to_string()
-    } else {
-        format!("{:?}", rep.kind)
-    };
-
     let kind_row = column![
         row![
             text(tr(lang, Msg::KindLabel))
                 .size(10)
                 .color(palette().text_subtle),
             Space::new().width(Length::Fixed(4.0)),
-            text(kind_name).size(10).color(palette().text_value),
+            // 「形式:」の値は、どの言語でもボタンと同じ文字にする
+            text(kind_button_label(lang, rep.kind))
+                .size(10)
+                .color(palette().text_value),
         ]
         .align_y(Alignment::Center),
         row![
-            kind_btn(RepresentationKind::BallAndStick, "Ball&Stick"),
-            kind_btn(RepresentationKind::Cartoon, "Cartoon"),
-            kind_btn(RepresentationKind::Cpk, "Spacefill"),
-            kind_btn(RepresentationKind::Licorice, "Licorice"),
-            kind_btn(RepresentationKind::Line, "Line"),
-            kind_btn(RepresentationKind::Surface, "Surface"),
-            kind_btn(RepresentationKind::Interaction, tr(lang, Msg::Interactions)),
+            kind_btn(RepresentationKind::BallAndStick),
+            kind_btn(RepresentationKind::Cartoon),
+            kind_btn(RepresentationKind::Cpk),
+            kind_btn(RepresentationKind::Licorice),
+            kind_btn(RepresentationKind::Line),
+            kind_btn(RepresentationKind::Surface),
+            kind_btn(RepresentationKind::Interaction),
         ]
         .spacing(3)
         .wrap(),
@@ -556,7 +577,27 @@ pub fn view_rep_context_menu<'a, Message: Clone + 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yui_core::selector::Selector;
+
+    #[test]
+    fn test_kind_and_selection_values_follow_the_language() {
+        assert_eq!(
+            kind_button_label(Lang::Ja, RepresentationKind::BallAndStick),
+            "Ball&Stick"
+        );
+        assert_eq!(
+            kind_button_label(Lang::Ja, RepresentationKind::Cpk),
+            "Spacefill"
+        );
+        assert_eq!(
+            kind_button_label(Lang::Ja, RepresentationKind::Interaction),
+            "相互作用"
+        );
+        assert_eq!(selection_value(Lang::En, &Selector::All), "All");
+        assert_eq!(selection_value(Lang::Ja, &Selector::All), "すべて");
+        let ids = Selector::AtomIds(vec![1, 2]);
+        assert_eq!(selection_value(Lang::En, &ids), "AtomIds([1, 2])");
+        assert_eq!(selection_value(Lang::Ja, &ids), "原子 ID: [1, 2]");
+    }
 
     #[test]
     fn test_inspector_empty_state() {

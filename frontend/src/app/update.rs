@@ -180,7 +180,8 @@ impl Yui {
                         Some(match crate::user_settings::save_plugins_enabled(&names) {
                             Ok(()) => {
                                 crate::plugins::set_configured(&names);
-                                "Saved. Restart YUI to apply the change.".to_string()
+                                crate::i18n::tr(self.lang, crate::i18n::Msg::PluginSaved)
+                                    .to_string()
                             }
                             Err(e) => format!("Could not save: {e}"),
                         });
@@ -459,7 +460,7 @@ impl Yui {
             }
             Message::PlayMotion => {
                 task = Task::perform(
-                    crate::movie_export::open_motion_dialog(),
+                    crate::movie_export::open_motion_dialog(self.lang),
                     Message::PlayMotionOpened,
                 );
             }
@@ -823,7 +824,7 @@ impl Yui {
             MenuAction::FileOpen => {
                 self.active_menu = None;
                 return Task::perform(
-                    workspace_file_io::open_workspace_file_dialog(),
+                    workspace_file_io::open_workspace_file_dialog(self.lang),
                     Message::WorkspaceFileOpened,
                 );
             }
@@ -840,14 +841,23 @@ impl Yui {
                             let path = self.current_workspace_path.clone();
                             let name = self.current_workspace_file_name.clone();
                             return Task::perform(
-                                workspace_file_io::save_workspace_file(path, name, yaml_content),
+                                workspace_file_io::save_workspace_file(
+                                    self.lang,
+                                    path,
+                                    name,
+                                    yaml_content,
+                                ),
                                 Message::WorkspaceFileSaved,
                             );
                         }
                         WorkspaceSaveMode::SaveAs => {
                             let name = self.current_workspace_file_name.clone();
                             return Task::perform(
-                                workspace_file_io::save_workspace_file_as(name, yaml_content),
+                                workspace_file_io::save_workspace_file_as(
+                                    self.lang,
+                                    name,
+                                    yaml_content,
+                                ),
                                 Message::WorkspaceFileSaved,
                             );
                         }
@@ -865,7 +875,11 @@ impl Yui {
                     Ok(yaml_content) => {
                         let name = self.current_workspace_file_name.clone();
                         return Task::perform(
-                            workspace_file_io::save_workspace_file_as(name, yaml_content),
+                            workspace_file_io::save_workspace_file_as(
+                                self.lang,
+                                name,
+                                yaml_content,
+                            ),
                             Message::WorkspaceFileSaved,
                         );
                     }
@@ -891,7 +905,7 @@ impl Yui {
                     format!("{stem}.pdb")
                 });
                 return Task::perform(
-                    workspace_file_io::export_structure_file(suggested_name, atom_group),
+                    workspace_file_io::export_structure_file(self.lang, suggested_name, atom_group),
                     Message::StructureExported,
                 );
             }
@@ -1056,14 +1070,14 @@ impl Yui {
             MenuAction::FileOpenTrajectory => {
                 self.active_menu = None;
                 return Task::perform(
-                    crate::trajectory::open_trajectory_dialog(),
+                    crate::trajectory::open_trajectory_dialog(self.lang),
                     Message::TrajectoryOpened,
                 );
             }
             MenuAction::FileOpenPlot => {
                 self.active_menu = None;
                 return Task::perform(
-                    super::pytools_ops::open_plot_dialog(),
+                    super::pytools_ops::open_plot_dialog(self.lang),
                     Message::PytoolsPlotOpened,
                 );
             }

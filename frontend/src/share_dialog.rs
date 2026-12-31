@@ -6,6 +6,9 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 use serde::Deserialize;
 
+use crate::canvas::dialog_label_width;
+use crate::i18n::{self, Lang, Msg, tr};
+
 /// 一覧に出る、有効な招待（秘密は含まない）
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct InviteInfo {
@@ -39,10 +42,10 @@ impl InviteRole {
         }
     }
 
-    fn label(self) -> &'static str {
+    fn label(self, lang: Lang) -> &'static str {
         match self {
-            InviteRole::Viewer => "Viewer (read only)",
-            InviteRole::Editor => "Editor",
+            InviteRole::Viewer => tr(lang, Msg::RoleViewer),
+            InviteRole::Editor => tr(lang, Msg::RoleEditor),
         }
     }
 }
@@ -65,11 +68,11 @@ impl Lifetime {
         }
     }
 
-    fn label(self) -> &'static str {
+    fn label(self, lang: Lang) -> &'static str {
         match self {
-            Lifetime::Hour => "1 hour",
-            Lifetime::Day => "1 day",
-            Lifetime::Week => "7 days",
+            Lifetime::Hour => tr(lang, Msg::LifetimeHour),
+            Lifetime::Day => tr(lang, Msg::LifetimeDay),
+            Lifetime::Week => tr(lang, Msg::LifetimeWeek),
         }
     }
 }
@@ -153,16 +156,6 @@ pub fn invite_link(http_base: &str, token: &str) -> String {
     format!("{}/#token={token}", http_base.trim_end_matches('/'))
 }
 
-/// 残りの時間を、短く言う（「59 min」「23 h」「6 d」）
-pub fn describe_remaining(secs: u64) -> String {
-    match secs {
-        0..=59 => "under a minute".to_string(),
-        60..=3599 => format!("{} min", secs / 60),
-        3600..=86_399 => format!("{} h", secs / 3600),
-        _ => format!("{} d", secs / 86_400),
-    }
-}
-
 /// 招待を作る（`POST /api/invites`）
 pub async fn create_invite(
     http_base: String,
@@ -206,37 +199,36 @@ pub async fn revoke_invite(http_base: String, id: String) -> Result<String, Stri
 pub fn view_share_dialog<'a, Message: Clone + 'a>(
     state: &'a ShareState,
     http_base: &str,
+    lang: Lang,
     on_action: impl Fn(ShareAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let mut body = column![
-        text("Share Session").size(14),
-        text(
-            "Give a collaborator an invitation. It has the chosen role only (it cannot open the terminal \
-             or change the structure), expires by itself and can be revoked here."
-        )
-        .size(11)
-        .width(Length::Fill),
+        text(tr(lang, Msg::ShareTitle)).size(14),
+        text(tr(lang, Msg::ShareDescription))
+            .size(11)
+            .width(Length::Fill),
     ]
     .spacing(10);
 
-    let mut roles = row![text("Role").size(12).width(Length::Fixed(80.0))]
+    let label = |m: Msg| text(tr(lang, m)).size(12).width(dialog_label_width(lang));
+    let mut roles = row![label(Msg::ShareRole)]
         .spacing(6)
         .align_y(Alignment::Center);
     for r in [InviteRole::Viewer, InviteRole::Editor] {
         roles = roles.push(crate::canvas::chip(
-            r.label().to_string(),
+            r.label(lang).to_string(),
             state.role == r,
             on_action(ShareAction::SetRole(r)),
         ));
     }
     body = body.push(roles);
 
-    let mut lifetimes = row![text("Valid for").size(12).width(Length::Fixed(80.0))]
+    let mut lifetimes = row![label(Msg::ShareValidFor)]
         .spacing(6)
         .align_y(Alignment::Center);
     for l in [Lifetime::Hour, Lifetime::Day, Lifetime::Week] {
         lifetimes = lifetimes.push(crate::canvas::chip(
-            l.label().to_string(),
+            l.label(lang).to_string(),
             state.lifetime == l,
             on_action(ShareAction::SetLifetime(l)),
         ));
@@ -244,7 +236,7 @@ pub fn view_share_dialog<'a, Message: Clone + 'a>(
     body = body.push(lifetimes);
 
     body = body.push(
-        button(text("Create invitation").size(12))
+        button(text(tr(lang, Msg::CreateInvitation)).size(12))
             .padding([4, 12])
             .style(crate::ui_style::accent_button)
             .on_press_maybe((!state.busy).then(|| on_action(ShareAction::Create))),
@@ -254,31 +246,28 @@ pub fn view_share_dialog<'a, Message: Clone + 'a>(
         let link = invite_link(http_base, &created.token);
         body = body.push(
             column![
-                text(format!(
-                    "Invitation {} ({}, valid for {}). The token is shown only now.",
-                    created.id,
-                    created.role,
-                    describe_remaining(created.expires_in_secs)
+                text(i18n::invite_created_label(
+                    lang,
+                    &created.id,
+                    &created.role,
+                    created.expires_in_secs
                 ))
                 .size(12),
                 text(link).size(11).width(Length::Fill),
                 row![
-                    button(text("Copy link").size(12))
+                    button(text(tr(lang, Msg::CopyLink)).size(12))
                         .padding([3, 10])
                         .style(crate::ui_style::secondary_button)
                         .on_press(on_action(ShareAction::CopyLink)),
-                    button(text("Copy token").size(12))
+                    button(text(tr(lang, Msg::CopyToken)).size(12))
                         .padding([3, 10])
                         .style(crate::ui_style::secondary_button)
                         .on_press(on_action(ShareAction::CopyToken)),
                 ]
                 .spacing(6),
-                text(
-                    "Desktop: yui-frontend --collab <backend address>/api/collab --token <token>. \
-                     Send it over a private channel."
-                )
-                .size(11)
-                .width(Length::Fill),
+                text(tr(lang, Msg::ShareDesktopHint))
+                    .size(11)
+                    .width(Length::Fill),
             ]
             .spacing(6),
         );
@@ -294,8 +283,10 @@ pub fn view_share_dialog<'a, Message: Clone + 'a>(
 
     let mut list = column![
         row![
-            text("Active invitations").size(12).width(Length::Fill),
-            button(text("Refresh").size(12))
+            text(tr(lang, Msg::ActiveInvitations))
+                .size(12)
+                .width(Length::Fill),
+            button(text(tr(lang, Msg::Refresh)).size(12))
                 .padding([2, 8])
                 .style(crate::ui_style::secondary_button)
                 .on_press_maybe((!state.busy).then(|| on_action(ShareAction::Refresh))),
@@ -304,20 +295,20 @@ pub fn view_share_dialog<'a, Message: Clone + 'a>(
     ]
     .spacing(4);
     if state.invites.is_empty() {
-        list = list.push(text("none").size(11));
+        list = list.push(text(tr(lang, Msg::NoInvitations)).size(11));
     }
     for invite in &state.invites {
         list = list.push(
             row![
-                text(format!(
-                    "{} {} - {} left",
-                    invite.role,
-                    invite.id,
-                    describe_remaining(invite.expires_in_secs)
+                text(i18n::invite_row_label(
+                    lang,
+                    &invite.role,
+                    &invite.id,
+                    invite.expires_in_secs
                 ))
                 .size(11)
                 .width(Length::Fill),
-                button(text("Revoke").size(11))
+                button(text(tr(lang, Msg::Revoke)).size(11))
                     .padding([2, 8])
                     .style(crate::ui_style::secondary_button)
                     .on_press_maybe(
@@ -331,7 +322,7 @@ pub fn view_share_dialog<'a, Message: Clone + 'a>(
     body = body.push(list);
 
     body = body.push(
-        button(text("Close").size(12))
+        button(text(tr(lang, Msg::Close)).size(12))
             .padding([4, 12])
             .style(crate::ui_style::accent_button)
             .on_press(on_action(ShareAction::Close)),
@@ -363,11 +354,12 @@ mod tests {
             invite_link("http://127.0.0.1:8080/", "tok"),
             "http://127.0.0.1:8080/#token=tok"
         );
-        assert_eq!(describe_remaining(10), "under a minute");
-        assert_eq!(describe_remaining(59 * 60 + 59), "59 min");
-        assert_eq!(describe_remaining(3600), "1 h");
-        assert_eq!(describe_remaining(23 * 3600 + 5), "23 h");
-        assert_eq!(describe_remaining(6 * 86_400 + 5), "6 d");
+        let left = |secs| i18n::remaining_label(Lang::En, secs);
+        assert_eq!(left(10), "under a minute");
+        assert_eq!(left(59 * 60 + 59), "59 min");
+        assert_eq!(left(3600), "1 h");
+        assert_eq!(left(23 * 3600 + 5), "23 h");
+        assert_eq!(left(6 * 86_400 + 5), "6 d");
         assert_eq!(Lifetime::Week.secs(), 604_800);
     }
 

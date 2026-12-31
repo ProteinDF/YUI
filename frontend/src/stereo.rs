@@ -4,8 +4,10 @@
 //! それぞれで描いた RGBA 画像を Full SBS または Half SBS で 1 枚に並べる。
 
 use iced::widget::{row, text};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element};
 
+use crate::canvas::dialog_label_width;
+use crate::i18n::{Lang, Msg, stereo_notice_label, tr};
 use crate::viewport::camera::{TurnAxis, turn_camera};
 use crate::viewport::offscreen::{linear_to_srgb, srgb_to_linear};
 use yui_core::state::CameraState;
@@ -95,21 +97,30 @@ impl StereoOptions {
 /// ダイアログに並べる立体視設定の行。`Off` のときはモード選択の 1 行だけを返す。
 pub fn view_stereo_rows<'a, Message: Clone + 'a>(
     options: StereoOptions,
+    lang: Lang,
     chip: impl Fn(String, bool, Message) -> Element<'a, Message> + Copy,
     on_action: impl Fn(StereoAction) -> Message + Copy + 'a,
 ) -> Vec<Element<'a, Message>> {
-    let label = |s: &'static str| text(s).size(12).width(Length::Fixed(80.0));
-    let mut mode_row = row![label("Stereo")].spacing(6).align_y(Alignment::Center);
+    let label = |m: Msg| text(tr(lang, m)).size(12).width(dialog_label_width(lang));
+    let mut mode_row = row![label(Msg::Stereo)]
+        .spacing(6)
+        .align_y(Alignment::Center);
     for m in StereoMode::ALL {
+        let name = match m {
+            StereoMode::Off => tr(lang, Msg::Off),
+            StereoMode::HalfSbs | StereoMode::FullSbs => m.label(),
+        };
         mode_row = mode_row.push(chip(
-            m.label().to_string(),
+            name.to_string(),
             options.mode == m,
             on_action(StereoAction::Mode(m)),
         ));
     }
     let mut rows: Vec<Element<'a, Message>> = vec![mode_row.into()];
     if options.mode != StereoMode::Off {
-        let mut angle_row = row![label("Angle")].spacing(6).align_y(Alignment::Center);
+        let mut angle_row = row![label(Msg::Angle)]
+            .spacing(6)
+            .align_y(Alignment::Center);
         for a in ANGLE_PRESETS {
             angle_row = angle_row.push(chip(
                 format!("{a:.0}°"),
@@ -120,14 +131,14 @@ pub fn view_stereo_rows<'a, Message: Clone + 'a>(
         rows.push(angle_row.into());
         rows.push(
             row![
-                label("Swap eyes"),
+                label(Msg::SwapEyes),
                 chip(
-                    "Normal".to_string(),
+                    tr(lang, Msg::EyesNormal).to_string(),
                     !options.swap_eyes,
                     on_action(StereoAction::SwapEyes(false)),
                 ),
                 chip(
-                    "Swapped".to_string(),
+                    tr(lang, Msg::EyesSwapped).to_string(),
                     options.swap_eyes,
                     on_action(StereoAction::SwapEyes(true)),
                 ),
@@ -242,14 +253,8 @@ impl StereoViewOptions {
     }
 
     /// 画面左下に一時表示する 1 行の案内文字列
-    pub fn notice_text(&self) -> String {
-        let swap = if self.swap_eyes { "Swapped" } else { "Normal" };
-        format!(
-            "{}  {:.0}°  {}   Esc: exit  [ ]: angle  x: swap  m: mode",
-            self.mode.label(),
-            self.angle_deg,
-            swap
-        )
+    pub fn notice_text(&self, lang: Lang) -> String {
+        stereo_notice_label(lang, self.mode.label(), self.angle_deg, self.swap_eyes)
     }
 
     /// 指定した目の `EyeView` を返す
@@ -596,8 +601,12 @@ mod tests {
         assert_eq!(opts.angle_deg, 4.0);
         assert!(!opts.swap_eyes);
         assert_eq!(
-            opts.notice_text(),
+            opts.notice_text(Lang::En),
             "Half SBS  4°  Normal   Esc: exit  [ ]: angle  x: swap  m: mode"
+        );
+        assert_eq!(
+            opts.notice_text(Lang::Ja),
+            "Half SBS  4°  通常   Esc: 終了  [ ]: 角度  x: 左右の入れ替え  m: 方式"
         );
 
         // 角度: 4 -> 2 -> 2 (下端で止まる) -> 4 -> 6 -> 6 (上端で止まる)
@@ -617,7 +626,7 @@ mod tests {
         opts.toggle_mode();
         assert_eq!(opts.mode, StereoMode::FullSbs);
         assert_eq!(
-            opts.notice_text(),
+            opts.notice_text(Lang::En),
             "Full SBS  6°  Swapped   Esc: exit  [ ]: angle  x: swap  m: mode"
         );
 
