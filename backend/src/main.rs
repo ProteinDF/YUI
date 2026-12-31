@@ -816,6 +816,11 @@ async fn handle_logs_socket(
     loop {
         tokio::select! {
             _ = &mut ended => break,
+            // クライアントからの Close や TCP 切断に気づけるよう受信側も読み続ける。
+            // Close 受信後もすぐ抜けず読み続けることで、Close 応答を送り切って None で終える。
+            incoming = socket.recv() => {
+                let Some(Ok(_)) = incoming else { break };
+            }
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
                 if let Ok(json_text) = serde_json::to_string(&msg)
@@ -2355,5 +2360,252 @@ mod tests {
             .unwrap();
         assert_eq!(nobody.status(), StatusCode::FORBIDDEN);
         let _ = std::fs::remove_file(root.parent().unwrap().join("outside_run.xyz"));
+    }
+
+    async fn spawn_test_log_server(
+        log_root: PathBuf,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::net::TcpListener;
+
+        let shared = Arc::new(AppStateShared {
+            app_state: Mutex::new(AppState::default()),
+            credentials: test_credentials(),
+            tx: broadcast::channel(10).0,
+            log_root: log_root.clone(),
+            workspace_root: log_root,
+            features: Features::all(),
+        });
+        let app = create_router(shared);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        (addr, handle)
+    }
+
+    struct RawWsClient {
+        stream: tokio::net::TcpStream,
+        buf: Vec<u8>,
+    }
+
+    impl RawWsClient {
+        async fn connect(addr: std::net::SocketAddr, log_path: &str) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "GET /api/logs?path={log_path} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{}\r\n\
+                 Authorization: Bearer {TEST_HOST_TOKEN}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 \r\n",
+                addr.port()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+
+            let mut buf = Vec::new();
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let mut chunk = [0u8; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "Closed before HTTP 101 response completed");
+                buf.extend_from_slice(&chunk[..n]);
+            };
+
+            let header_text = String::from_utf8_lossy(&buf[..header_end]);
+            let status_line = header_text.lines().next().unwrap_or("");
+            assert!(
+                status_line.starts_with("HTTP/1.1 101 "),
+                "Expected 101 Switching Protocols, got: {status_line}"
+            );
+            buf.drain(..header_end);
+            Self { stream, buf }
+        }
+
+        async fn ensure_bytes(&mut self, needed: usize) -> bool {
+            use tokio::io::AsyncReadExt;
+
+            while self.buf.len() < needed {
+                let mut chunk = [0u8; 1024];
+                let n = self.stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    return false;
+                }
+                self.buf.extend_from_slice(&chunk[..n]);
+            }
+            true
+        }
+
+        async fn read_log_message(&mut self) -> crate::log_stream::LogStreamMessage {
+            loop {
+                assert!(self.ensure_bytes(2).await, "Unexpected EOF before frame");
+                let opcode = self.buf[0] & 0x0f;
+                assert_eq!(self.buf[1] & 0x80, 0, "Server frames must not be masked");
+                let len_code = (self.buf[1] & 0x7f) as usize;
+                let (header_len, payload_len) = if len_code < 126 {
+                    (2, len_code)
+                } else if len_code == 126 {
+                    assert!(self.ensure_bytes(4).await, "Unexpected EOF in length");
+                    let len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+                    (4, len)
+                } else {
+                    assert!(self.ensure_bytes(10).await, "Unexpected EOF in length");
+                    let bytes: [u8; 8] = self.buf[2..10].try_into().unwrap();
+                    (10, u64::from_be_bytes(bytes) as usize)
+                };
+                let total_len = header_len + payload_len;
+                assert!(self.ensure_bytes(total_len).await, "Unexpected EOF in body");
+                let payload = self.buf[header_len..total_len].to_vec();
+                self.buf.drain(..total_len);
+                if opcode == 0x01 {
+                    return serde_json::from_slice(&payload).unwrap();
+                }
+            }
+        }
+
+        async fn send_masked_close(&mut self) {
+            use tokio::io::AsyncWriteExt;
+
+            let [m0, m1, m2, m3] = [0x12, 0x34, 0x56, 0x78];
+            let [c0, c1] = 1000u16.to_be_bytes();
+            let frame = [0x88, 0x82, m0, m1, m2, m3, c0 ^ m0, c1 ^ m1];
+            self.stream.write_all(&frame).await.unwrap();
+            self.stream.flush().await.unwrap();
+        }
+
+        async fn shutdown_write(&mut self) {
+            use tokio::io::AsyncWriteExt;
+
+            self.stream.shutdown().await.unwrap();
+        }
+
+        async fn read_until_eof(&mut self) {
+            use tokio::io::AsyncReadExt;
+
+            self.buf.clear();
+            let mut chunk = [0u8; 256];
+            loop {
+                let n = self.stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// 書き込みのないファイルとまだ無いファイルの両方で、Close フレームと書き込み側 shutdown の
+    /// どちらの切り方でもサーバー側のログ監視ハンドラーが終了し EOF になることを確かめる。
+    #[tokio::test]
+    async fn test_logs_websocket_stops_on_client_close_or_eof() {
+        use crate::log_stream::LogStreamMessage;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_root = temp_dir.path().to_path_buf();
+        let (addr, server) = spawn_test_log_server(log_root.clone()).await;
+
+        let check_all = async {
+            // 1. まだ無いファイル: Close フレームと書き込み側 shutdown の 2 通り
+            for send_close in [true, false] {
+                let mut client = RawWsClient::connect(addr, "job.log").await;
+                let first = client.read_log_message().await;
+                assert!(matches!(first, LogStreamMessage::Waiting { .. }));
+                if send_close {
+                    client.send_masked_close().await;
+                } else {
+                    client.shutdown_write().await;
+                }
+                client.read_until_eof().await;
+            }
+
+            // 2. 書き込みのないファイル: 空ファイルを作成して 2 通り
+            std::fs::File::create(log_root.join("job.log")).unwrap();
+            for send_close in [true, false] {
+                let mut client = RawWsClient::connect(addr, "job.log").await;
+                let first = client.read_log_message().await;
+                assert!(matches!(
+                    first,
+                    LogStreamMessage::Connected {
+                        file_exists: true,
+                        ..
+                    }
+                ));
+                if send_close {
+                    client.send_masked_close().await;
+                } else {
+                    client.shutdown_write().await;
+                }
+                client.read_until_eof().await;
+            }
+        };
+
+        let result = tokio::time::timeout(Duration::from_secs(10), check_all).await;
+        server.abort();
+        result.expect("Timed out waiting for server to close log WebSocket");
+    }
+
+    /// 2 本つないで 1 本を切ったあと、残った 1 本に追記した行が届くことを確かめる。
+    #[tokio::test]
+    async fn test_logs_websocket_second_client_receives_lines_after_first_disconnects() {
+        use crate::log_stream::LogStreamMessage;
+        use std::io::Write;
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_root = temp_dir.path().to_path_buf();
+        let log_file = log_root.join("job.log");
+        std::fs::File::create(&log_file).unwrap();
+
+        let (addr, server) = spawn_test_log_server(log_root).await;
+
+        let check = async {
+            let mut client1 = RawWsClient::connect(addr, "job.log").await;
+            let mut client2 = RawWsClient::connect(addr, "job.log").await;
+
+            let msg1 = client1.read_log_message().await;
+            let msg2 = client2.read_log_message().await;
+            for first in [msg1, msg2] {
+                assert!(matches!(
+                    first,
+                    LogStreamMessage::Connected {
+                        file_exists: true,
+                        ..
+                    }
+                ));
+            }
+
+            client1.send_masked_close().await;
+            client1.read_until_eof().await;
+
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log_file)
+                    .unwrap();
+                writeln!(f, "line after close").unwrap();
+            }
+
+            let next = client2.read_log_message().await;
+            let expected = LogStreamMessage::Lines(vec!["line after close".to_string()]);
+            assert_eq!(next, expected);
+
+            client2.send_masked_close().await;
+            client2.read_until_eof().await;
+        };
+
+        let result = tokio::time::timeout(Duration::from_secs(10), check).await;
+        server.abort();
+        result.expect("Timed out waiting for remaining log WebSocket client");
     }
 }
