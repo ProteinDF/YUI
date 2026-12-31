@@ -47,6 +47,7 @@ and this project adheres to [Calendar Versioning](https://calver.org/) (`YYYY.MM
 - While a tab is dragged, a small box with its name follows the mouse, as in VSCode. The arrangement of the groups and their sizes are saved in the workspace (`editor_layout`) and restored when it is opened.
 
 ### Fixed
+- Tailing a log no longer keeps `yui-backend` using CPU continuously while the watched file exists (including while connected), and closing the app while no lines are being written no longer leaves the watcher running or CPU usage high. Watchers for files that do not exist yet also end after disconnection. Checked with automated tests and measurements on Linux; macOS and Windows are not checked.
 - Auto Scroll in the Log Viewer now follows the end of the log as new lines arrive, filters or pane sizes change, or the tab is moved, and turns off automatically when scrolling up while keeping the current scroll position until toggled back on.
 - The window icon of the desktop app is now 128 x 128: the 256 x 256 version was too large for the X11 request limit, so the window had no icon on X11.
 - The macOS app bundle (the dmg) carries an `icon.icns` built from the app icon, so the Dock and Finder show the icon.

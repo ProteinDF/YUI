@@ -24,6 +24,25 @@ pub enum LogStreamMessage {
     Error(String),
 }
 
+type WatchReceiver = mpsc::Receiver<notify::Result<notify::Event>>;
+
+/// ファイルの変更・作成だけを伝える watcher を作る。
+fn change_watcher() -> notify::Result<(RecommendedWatcher, WatchReceiver)> {
+    let (notify_tx, notify_rx) = mpsc::channel(100);
+    let watcher = RecommendedWatcher::new(
+        move |res: notify::Result<notify::Event>| {
+            // Linux の inotify はファイルを開くだけでもイベントを出すため、
+            // 読むだけのアクセスは捨てて read_new_lines() の自己ループを防ぐ。
+            if res.as_ref().is_ok_and(|event| event.kind.is_access()) {
+                return;
+            }
+            let _ = notify_tx.blocking_send(res);
+        },
+        notify::Config::default().with_poll_interval(Duration::from_millis(200)),
+    )?;
+    Ok((watcher, notify_rx))
+}
+
 /// バックグラウンドタスクでファイル変更を監視し、非同期チャンネルへ `LogStreamMessage` を配信する
 pub fn spawn_log_stream(
     path: PathBuf,
@@ -63,16 +82,8 @@ pub fn spawn_log_stream(
         }
 
         // notify によるファイル・ディレクトリ監視のセットアップ
-        let (notify_tx, mut notify_rx) = mpsc::channel(100);
-        let watcher_res = RecommendedWatcher::new(
-            move |res| {
-                let _ = notify_tx.blocking_send(res);
-            },
-            notify::Config::default().with_poll_interval(Duration::from_millis(200)),
-        );
-
-        let mut watcher = match watcher_res {
-            Ok(w) => w,
+        let (mut watcher, mut notify_rx) = match change_watcher() {
+            Ok(pair) => pair,
             Err(e) => {
                 let _ = tx
                     .send(LogStreamMessage::Error(format!(
@@ -196,5 +207,44 @@ mod tests {
             }
             other => panic!("Unexpected message: {:?}", other),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_change_watcher_ignores_read_only_access() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let log_file = temp_dir.path().join("access.log");
+        std::fs::write(&log_file, "initial line\n").unwrap();
+
+        let (mut watcher, mut rx) = change_watcher().unwrap();
+        watcher
+            .watch(&log_file, RecursiveMode::NonRecursive)
+            .unwrap();
+
+        for _ in 0..5 {
+            let text = std::fs::read_to_string(&log_file).unwrap();
+            assert_eq!(text, "initial line\n");
+        }
+
+        let quiet = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+        assert!(
+            quiet.is_err(),
+            "Read-only open/read must not emit events: {quiet:?}"
+        );
+
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_file)
+                .unwrap();
+            writeln!(f, "appended line").unwrap();
+        }
+
+        let received = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        let event = received
+            .expect("Timed out waiting for write event")
+            .expect("Watcher channel closed")
+            .expect("Watcher error");
+        assert!(!event.kind.is_access());
     }
 }
