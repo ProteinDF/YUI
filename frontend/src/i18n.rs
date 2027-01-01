@@ -225,6 +225,7 @@ define_messages! {
     SelectionNamePlaceholder,
     Apply,
     AllAtoms,
+    AllResidues,
     NoAtoms,
     AtomIds,
     AtomName,
@@ -563,6 +564,7 @@ fn en(msg: Msg) -> &'static str {
         Msg::SelectionNamePlaceholder => "Selection name...",
         Msg::Apply => "Apply",
         Msg::AllAtoms => "All atoms",
+        Msg::AllResidues => "All residues",
         Msg::NoAtoms => "No atoms",
         Msg::AtomIds => "Atom IDs",
         Msg::AtomName => "Name",
@@ -914,6 +916,7 @@ fn ja(msg: Msg) -> Option<&'static str> {
         Msg::SelectionNamePlaceholder => Some("選択の名前..."),
         Msg::Apply => Some("適用"),
         Msg::AllAtoms => Some("すべての原子"),
+        Msg::AllResidues => Some("すべての残基"),
         Msg::NoAtoms => Some("原子なし"),
         Msg::AtomIds => Some("原子 ID"),
         Msg::AtomName => Some("名前"),
@@ -1208,6 +1211,15 @@ pub fn model_node_label(lang: Lang, key: &str) -> String {
 /// 構造ツリーの鎖の行
 pub fn chain_node_label(lang: Lang, key: &str) -> String {
     format!("{} {key}", tr(lang, Msg::Chain))
+}
+
+/// 鎖のすべての残基を選ぶ条件の要約
+pub fn chain_all_residues_label(lang: Lang, chain: &str) -> String {
+    let name = chain_node_label(lang, chain);
+    match lang {
+        Lang::En => format!("{name} (all residues)"),
+        Lang::Ja => format!("{name} (すべての残基)"),
+    }
 }
 
 /// 構造ツリーの項目の名前を訳す。
@@ -1722,6 +1734,7 @@ mod tests {
                 all_models_label(Lang::Ja, n),
                 model_node_label(Lang::Ja, ""),
                 chain_node_label(Lang::Ja, ""),
+                chain_all_residues_label(Lang::Ja, ""),
                 chains_count_label(Lang::Ja, n),
                 residues_count_label(Lang::Ja, n),
                 atoms_count_label(Lang::Ja, n),

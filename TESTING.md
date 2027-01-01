@@ -167,7 +167,7 @@ Use this checklist to interactively verify the features added up to version `202
 ### 5.6 Representation Inspector & context menus
 
 - [ ] **Representation card controls:**
-  - **Action:** In the Right pane (Inspector), click "+ Add" to create a representation. Click the eye icon (`👁` / `🚫`) to toggle visibility. Switch between kinds (`Ball&Stick`, `Cartoon`, `Spacefill`, `Licorice`, `Line`, `Surface`, `Interactions`). Right-click the card to test the context menu. Click the "✕" button to delete the representation.
+  - **Action:** In the Right pane (Inspector), click "+ Add" to create a representation. Click the circle icon (`●` / `○`) to toggle visibility. Switch between kinds (`Ball&Stick`, `Cartoon`, `Spacefill`, `Licorice`, `Line`, `Surface`, `Interactions`). Right-click the card to test the context menu. Click the "×" button to delete the representation.
   - **Expected result:** Visibility toggling immediately hides or shows the representation. Switching kinds re-renders the geometry in the 3D viewport. Deleting removes the card and its visual elements.
 
 ### 5.7 Named selections
@@ -419,11 +419,11 @@ If you encounter an unexpected crash, panic, or rendering glitch:
 ### 5.21 Spacefill, Licorice and Line
 
 - [ ] **The four kinds look different:**
-  - **Action:** Open `core/tests/data/1hls.pdb`. Delete the second card (`ball_and_stick_default`) with its ✕ so that only the first card is left, then switch the first card's kind between Ball&Stick, Spacefill, Licorice and Line.
+  - **Action:** Open `core/tests/data/1hls.pdb`. Delete the second card (`ball_and_stick_default`) with its × so that only the first card is left, then switch the first card's kind between Ball&Stick, Spacefill, Licorice and Line.
   - **Expected result:** Ball&Stick shows small balls and gray sticks. Spacefill shows large balls at the van der Waals radius, with no sticks. Licorice shows thick sticks colored by atom with smooth joints. Line shows thin colored lines and no balls. The kind of a Show As menu item (right-click a tree node) does the same.
 - [ ] **Mixed kinds, picking and selection:**
   - **Action:** With the two default cards (Cartoon and Ball&Stick), change the first card to Spacefill, then to Licorice. Then bring back a single Ball&Stick card and add a second card with a selection of one chain (or use Show As on a residue) and give it Spacefill. Left-click atoms of each kind, then select one.
-  - **Expected result:** Each card is drawn on its own and they overlap. With Spacefill on the first card, the whole structure is drawn as large balls (the Ball&Stick inside is hidden); with Licorice, thick sticks appear around the balls. The one chain is drawn as Spacefill and the rest as before; where they meet the sticks end at the big balls. A card that is switched off (🚫) stops drawing only itself: the other cards stay as they are, even if they select the same atoms. Hiding atoms (the tree's or the viewport menu's Hide) creates a card marked "hides these atoms"; while its eye is on (👁) those atoms are gone from every card, and switching it off (🚫) brings them back. Clicking an atom picks it in every kind (a Line atom within a few pixels of the line), and the selection highlight is as large as the drawn atom.
+  - **Expected result:** Each card is drawn on its own and they overlap. With Spacefill on the first card, the whole structure is drawn as large balls (the Ball&Stick inside is hidden); with Licorice, thick sticks appear around the balls. The one chain is drawn as Spacefill and the rest as before; where they meet the sticks end at the big balls. A card that is switched off (○) stops drawing only itself: the other cards stay as they are, even if they select the same atoms. Hiding atoms (the tree's or the viewport menu's Hide) creates a card marked "hides these atoms"; while it is on (●) those atoms are gone from every card, and switching it off (○) brings them back. Clicking an atom picks it in every kind (a Line atom within a few pixels of the line), and the selection highlight is as large as the drawn atom.
 
 ### 5.22 Exporting the view as SVG
 
@@ -431,14 +431,14 @@ If you encounter an unexpected crash, panic, or rendering glitch:
   - **Action:** Open `core/tests/data/1hls.pdb`, turn the view to some angle, then click "File" -> "Export Image (SVG)..." and save `view.svg`. Open `view.svg` in a web browser.
   - **Expected result:** The status bar shows `Exported image to '.../view.svg'`. The browser shows the atoms as circles and the bonds as lines, in the same orientation as the screen, with the background color of the viewport. Near atoms hide far ones. The interaction lines (add an Interactions card first) appear as dashed lines in their colors; the ribbon (Cartoon) appears as flat-shaded polygons, and so do molecular surfaces and CUBE isosurfaces (a see-through surface lets the atoms and ribbon show through). Try a Surface card too (opaque, then with an opacity of 50 %): the file gets larger (a few MB) but opens in a browser. Interpenetrating triangles can overlap wrongly, and faint seams can show between translucent triangles (known limits of the painter's algorithm); with a very large surface the status bar says that there are too many triangles. The picture has the aspect of the 3D pane.
 - [ ] **Follows the representations:**
-  - **Action:** Switch the Ball&Stick card to Spacefill (or hide a card with 🚫), then export again.
+  - **Action:** Switch the Ball&Stick card to Spacefill (or hide a card with its ● button), then export again.
   - **Expected result:** The SVG shows what the screen shows (large spheres, no sticks for Spacefill; a hidden card is absent). After "File" -> "New", "Export Image (SVG)..." is disabled.
 
 ### 5.23 Gaussian CUBE isosurface
 
 - [ ] **Open a CUBE file and see its isosurface:**
   - **Action:** Click "File" -> "Open CUBE (Isosurface)..." and choose `core/tests/data/sphere.cube` (a test sphere, exp(-r²), in Bohr). Optionally open `core/tests/data/1hls.pdb` first.
-  - **Expected result:** The status bar shows `Opened CUBE 'sphere.cube' (isosurface at ±0.050)`. A blue translucent sphere of radius about 0.92 Å (sqrt(ln 20) Bohr) appears around the origin. "File" -> "Close CUBE" removes it. Choosing a file that is not a CUBE shows an error and changes nothing. For an MO CUBE the positive lobe is blue and the negative lobe red. A CUBE card appears at the top of the Right pane (file name, isolevel slider, ✕ to close).
+  - **Expected result:** The status bar shows `Opened CUBE 'sphere.cube' (isosurface at ±0.050)`. A blue translucent sphere of radius about 0.92 Å (sqrt(ln 20) Bohr) appears around the origin. "File" -> "Close CUBE" removes it. Choosing a file that is not a CUBE shows an error and changes nothing. For an MO CUBE the positive lobe is blue and the negative lobe red. A CUBE card appears at the top of the Right pane (file name, isolevel slider, × to close).
 - [ ] **Isolevel slider and orbital selection:**
   - **Action:** Open `core/tests/data/orbitals.cube` (two datasets: s-like and p-like). Drag the Isolevel slider; use ◀ / ▶ to switch between orbital 1 and orbital 2.
   - **Expected result:** Orbital 1 is a blue sphere; orbital 2 is a pair of lobes, blue on the +x side and red on the -x side. Lowering the level makes the surface bigger, raising it makes it smaller and finally empty (the card says "No surface at this level"). The UI stays responsive while dragging (the surface may lag a little). Switching orbital resets the level to that orbital's default. The two lobes have color swatches (+ color / - color); clicking one recolors the surface at once.

@@ -1210,21 +1210,22 @@ mod tests {
         assert_eq!(
             shown(Lang::En),
             [
-                "s.yaml: theme 'blue' is not 'dark' or 'light'; using dark",
-                "s.yaml: editor.font_size 100 is out of range (6 - 72); using 14",
+                "theme 'blue' is not 'dark' or 'light'; using dark (s.yaml)",
+                "editor.font_size 100 is out of range (6 - 72); using 14 (s.yaml)",
             ]
         );
         assert_eq!(
             shown(Lang::Ja),
             [
-                "s.yaml: theme 'blue' は 'dark' でも 'light' でもありません。dark を使います",
-                "s.yaml: editor.font_size の 100 は範囲外です (6 - 72)。14 を使います",
+                "theme 'blue' は 'dark' でも 'light' でもありません。dark を使います (s.yaml)",
+                "editor.font_size の 100 は範囲外です (6 - 72)。14 を使います (s.yaml)",
             ]
         );
         // YAML の解析のエラーは、本文を訳さずに付ける
         let l = parse_settings("a: [", "s.yaml", &any);
         let ja = l.warnings[0].text(Lang::Ja);
-        assert!(ja.starts_with("s.yaml: YAML が正しくありません ("), "{ja}");
+        assert!(ja.starts_with("YAML が正しくありません ("), "{ja}");
+        assert!(ja.ends_with(" (s.yaml)"), "{ja}");
     }
 
     #[test]

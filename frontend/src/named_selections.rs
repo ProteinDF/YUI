@@ -218,8 +218,18 @@ pub(crate) fn format_selector_summary(selector: &Selector, lang: Lang) -> String
         Selector::Name(names) => labeled(Msg::AtomName, names.join(", ")),
         Selector::ResidueName(names) => labeled(Msg::Residue, names.join(", ")),
         Selector::ResidueRange { chain, start, end } => {
+            // `i32::MIN` / `i32::MAX` は「端がない」を表す内部の値なので、画面には出さない
+            let (open_start, open_end) = (*start == i32::MIN, *end == i32::MAX);
+            if open_start && open_end {
+                return match chain.as_deref() {
+                    Some(chain) => i18n::chain_all_residues_label(lang, chain),
+                    None => tr(lang, Msg::AllResidues).to_string(),
+                };
+            }
             let ch = chain.as_deref().unwrap_or("*");
-            labeled(Msg::Range, format!("/{ch}/{start}..{end}"))
+            let number = |n: &i32, open: bool| if open { String::new() } else { n.to_string() };
+            let (from, to) = (number(start, open_start), number(end, open_end));
+            labeled(Msg::Range, format!("/{ch}/{from}..{to}"))
         }
         Selector::PathWildcard(p) => labeled(Msg::Wildcard, p.to_string()),
         Selector::PathRegex(r) => labeled(Msg::Regex, r.to_string()),
@@ -251,6 +261,38 @@ mod tests {
                 "原子 ID: 4 原子 ([1, 2, 3]...)",
             ),
             (not_carbon, "NOT (Element: C)", "NOT (元素: C)"),
+        ] {
+            assert_eq!(format_selector_summary(&selector, Lang::En), en);
+            assert_eq!(format_selector_summary(&selector, Lang::Ja), ja);
+        }
+    }
+
+    #[test]
+    fn test_format_residue_range_with_open_ends() {
+        let range = |chain: Option<&str>, start, end| Selector::ResidueRange {
+            chain: chain.map(str::to_string),
+            start,
+            end,
+        };
+        let (min, max) = (i32::MIN, i32::MAX);
+        for (selector, en, ja) in [
+            (
+                range(Some("A"), min, max),
+                "Chain A (all residues)",
+                "鎖 A (すべての残基)",
+            ),
+            (range(None, min, max), "All residues", "すべての残基"),
+            (
+                range(Some("AB"), min, 10),
+                "Range: /AB/..10",
+                "範囲: /AB/..10",
+            ),
+            (
+                range(Some("AB"), 10, max),
+                "Range: /AB/10..",
+                "範囲: /AB/10..",
+            ),
+            (range(None, 1, 10), "Range: /*/1..10", "範囲: /*/1..10"),
         ] {
             assert_eq!(format_selector_summary(&selector, Lang::En), en);
             assert_eq!(format_selector_summary(&selector, Lang::Ja), ja);

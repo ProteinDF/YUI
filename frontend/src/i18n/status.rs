@@ -6,8 +6,10 @@
 
 use yui_core::representation::RepresentationKind;
 
+use super::error::UiError;
 use super::{Lang, LanguageSetting, Msg, tr};
 use crate::menu::command::CommandError;
+use crate::representation_inspector::kind_button_label;
 use crate::selection::HighlightStyle;
 use crate::ui_style::ThemeKind;
 
@@ -203,17 +205,17 @@ pub enum Status<'a> {
     },
     /// ワークスペースを YAML にできず、保存まで進めなかった
     WorkspaceSerializeFailed {
-        error: &'a str,
+        error: &'a UiError,
     },
     StructureSaveFailed {
-        error: &'a str,
+        error: &'a UiError,
     },
     ImageSaveFailed {
         error: &'a str,
     },
     /// 画像を作る前の段階で失敗した
     ImageExportFailed {
-        error: &'a str,
+        error: &'a UiError,
     },
     CubeOpenFailed {
         error: &'a str,
@@ -229,7 +231,7 @@ pub enum Status<'a> {
     },
     TextSaveFailed {
         file: &'a str,
-        error: &'a str,
+        error: &'a UiError,
     },
     WorkspaceStateReadFailed {
         error: &'a str,
@@ -493,7 +495,8 @@ impl Status<'_> {
             }
             Status::HiddenAtom { atom_id } => format!("Hidden atom #{atom_id}"),
             Status::AtomRepresentationChanged { atom_id, kind } => {
-                format!("Changed representation of atom #{atom_id} to {kind:?}")
+                let kind = kind_button_label(Lang::En, kind);
+                format!("Changed representation of atom #{atom_id} to {kind}")
             }
             Status::AtomColorChanged { atom_id } => {
                 format!("Changed color scheme of atom #{atom_id}")
@@ -517,7 +520,8 @@ impl Status<'_> {
             }
             Status::Hidden { label } => format!("Hidden {label}"),
             Status::RepresentationChanged { label, kind } => {
-                format!("Changed representation of {label} to {kind:?}")
+                let kind = kind_button_label(Lang::En, kind);
+                format!("Changed representation of {label} to {kind}")
             }
             Status::ColorSchemeChanged { label } => format!("Changed color scheme of {label}"),
             Status::SavedAsNamedSelection { label, name } => {
@@ -528,7 +532,8 @@ impl Status<'_> {
                 format!("Toggled visibility of {id} to {visible}")
             }
             Status::RepresentationKindChanged { id, kind } => {
-                format!("Changed representation kind of {id} to {kind:?}")
+                let kind = kind_button_label(Lang::En, kind);
+                format!("Changed representation kind of {id} to {kind}")
             }
             Status::InteractionFiltersUpdated { id } => {
                 format!("Updated interaction filters for {id}")
@@ -574,15 +579,17 @@ impl Status<'_> {
             Status::TitleStandalone => "YUI [Local Standalone]".to_string(),
             Status::WorkspaceOpenFailed { error }
             | Status::WorkspaceSaveFailed { error }
-            | Status::StructureSaveFailed { error }
             | Status::ImageSaveFailed { error }
             | Status::CubeOpenFailed { error }
             | Status::CubeSurfaceFailed { error }
-            | Status::TextOpenFailed { error }
-            | Status::TextSaveFailed { error, .. } => format!("Error: {error}"),
-            Status::WorkspaceSerializeFailed { error }
-            | Status::ImageExportFailed { error }
-            | Status::AnimationNotStarted { error } => format!("Export failed: {error}"),
+            | Status::TextOpenFailed { error } => format!("Error: {error}"),
+            Status::StructureSaveFailed { error } | Status::TextSaveFailed { error, .. } => {
+                format!("Error: {error}")
+            }
+            Status::WorkspaceSerializeFailed { error } | Status::ImageExportFailed { error } => {
+                format!("Export failed: {error}")
+            }
+            Status::AnimationNotStarted { error } => format!("Export failed: {error}"),
             Status::CubeAtomsFailed { error } | Status::WorkspaceStateReadFailed { error } => {
                 error.to_string()
             }
@@ -812,7 +819,8 @@ impl Status<'_> {
             }
             Status::HiddenAtom { atom_id } => format!("原子 #{atom_id} を隠しました"),
             Status::AtomRepresentationChanged { atom_id, kind } => {
-                format!("原子 #{atom_id} の表示形式を {kind:?} に変更しました")
+                let kind = kind_button_label(Lang::Ja, kind);
+                format!("原子 #{atom_id} の表示形式を {kind} に変更しました")
             }
             Status::AtomColorChanged { atom_id } => {
                 format!("原子 #{atom_id} の色分けを変更しました")
@@ -838,7 +846,8 @@ impl Status<'_> {
             }
             Status::Hidden { label } => format!("{label} を隠しました"),
             Status::RepresentationChanged { label, kind } => {
-                format!("{label} の表示形式を {kind:?} に変更しました")
+                let kind = kind_button_label(Lang::Ja, kind);
+                format!("{label} の表示形式を {kind} に変更しました")
             }
             Status::ColorSchemeChanged { label } => format!("{label} の色分けを変更しました"),
             Status::SavedAsNamedSelection { label, name } => {
@@ -848,7 +857,8 @@ impl Status<'_> {
             Status::VisibilityToggled { id, visible: true } => format!("{id} を表示しました"),
             Status::VisibilityToggled { id, visible: false } => format!("{id} を隠しました"),
             Status::RepresentationKindChanged { id, kind } => {
-                format!("{id} の表示形式を {kind:?} に変更しました")
+                let kind = kind_button_label(Lang::Ja, kind);
+                format!("{id} の表示形式を {kind} に変更しました")
             }
             Status::InteractionFiltersUpdated { id } => {
                 format!("{id} の相互作用の絞り込みを更新しました")
@@ -899,18 +909,23 @@ impl Status<'_> {
             Status::WorkspaceSaveFailed { error } => {
                 format!("ワークスペースを保存できませんでした: {error}")
             }
-            Status::WorkspaceSerializeFailed { error } => {
-                format!("ワークスペースを保存できませんでした (保存されていません): {error}")
-            }
-            Status::StructureSaveFailed { error } => {
-                format!("構造を書き出せませんでした (保存されていません): {error}")
-            }
+            // 次の 4 つ（これと、`ImageExportFailed`、`TextSaveFailed`）は、ここで「保存されていません」と
+            // 書くので、エラーの文の同じ注記は付けない
+            Status::WorkspaceSerializeFailed { error } => format!(
+                "ワークスペースを保存できませんでした (保存されていません): {}",
+                error.text_without_unsaved_note(Lang::Ja)
+            ),
+            Status::StructureSaveFailed { error } => format!(
+                "構造を書き出せませんでした (保存されていません): {}",
+                error.text_without_unsaved_note(Lang::Ja)
+            ),
             Status::ImageSaveFailed { error } => {
                 format!("画像を保存できませんでした: {error}")
             }
-            Status::ImageExportFailed { error } => {
-                format!("画像の書き出しに失敗しました (保存されていません): {error}")
-            }
+            Status::ImageExportFailed { error } => format!(
+                "画像の書き出しに失敗しました (保存されていません): {}",
+                error.text_without_unsaved_note(Lang::Ja)
+            ),
             Status::CubeOpenFailed { error } => {
                 format!("CUBE ファイルを開けませんでした: {error}")
             }
@@ -923,9 +938,10 @@ impl Status<'_> {
             Status::TextOpenFailed { error } => {
                 format!("テキストファイルを開けませんでした: {error}")
             }
-            Status::TextSaveFailed { file, error } => {
-                format!("'{file}' を保存できませんでした (変更は保存されていません): {error}")
-            }
+            Status::TextSaveFailed { file, error } => format!(
+                "'{file}' を保存できませんでした (変更は保存されていません): {}",
+                error.text_without_unsaved_note(Lang::Ja)
+            ),
             Status::WorkspaceStateReadFailed { error } => {
                 format!("ワークスペースの状態を読み込めませんでした: {error}")
             }
@@ -1186,6 +1202,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_representation_kinds_are_shown_like_the_inspector_buttons() {
+        use RepresentationKind as K;
+        for (kind, en, ja) in [
+            (K::BallAndStick, "Ball&Stick", "Ball&Stick"),
+            (K::Cartoon, "Cartoon", "Cartoon"),
+            (K::Cpk, "Spacefill", "Spacefill"),
+            (K::Licorice, "Licorice", "Licorice"),
+            (K::Line, "Line", "Line"),
+            (K::Surface, "Surface", "Surface"),
+            (K::Interaction, "Interactions", "相互作用"),
+        ] {
+            for (status, en_text, ja_text) in [
+                (
+                    Status::AtomRepresentationChanged { atom_id: 3, kind },
+                    format!("Changed representation of atom #3 to {en}"),
+                    format!("原子 #3 の表示形式を {ja} に変更しました"),
+                ),
+                (
+                    Status::RepresentationChanged { label: "x", kind },
+                    format!("Changed representation of x to {en}"),
+                    format!("x の表示形式を {ja} に変更しました"),
+                ),
+                (
+                    Status::RepresentationKindChanged { id: "r", kind },
+                    format!("Changed representation kind of r to {en}"),
+                    format!("r の表示形式を {ja} に変更しました"),
+                ),
+            ] {
+                assert_eq!(status.text(Lang::En), en_text);
+                assert_eq!(status.text(Lang::Ja), ja_text);
+            }
+        }
+    }
+
+    #[test]
+    fn test_the_unsaved_note_appears_exactly_once() {
+        const NOTE: &str = "保存されていません";
+        let body = || "denied".to_string();
+        let writes = [
+            UiError::SaveFile(body()),
+            UiError::WriteFile(body()),
+            UiError::WriteStructureFile(body()),
+            UiError::WritePngFile(body()),
+            UiError::WriteSvgFile(body()),
+            UiError::SaveZip(body()),
+        ];
+        let mut errors = vec![];
+        for error in writes {
+            // 入れ子の内側の注記も、同じように扱う
+            errors.push(UiError::LoadFolder {
+                path: "d".to_string(),
+                error: Box::new(error.clone()),
+            });
+            errors.push(UiError::WithAdapter {
+                error: Box::new(error.clone()),
+                adapter: "a".to_string(),
+            });
+            errors.push(error);
+        }
+        // 注記のないエラーでも、外側の注記は残る
+        errors.push(UiError::External(body()));
+
+        for error in &errors {
+            for status in [
+                Status::WorkspaceSerializeFailed { error },
+                Status::StructureSaveFailed { error },
+                Status::ImageExportFailed { error },
+                Status::TextSaveFailed {
+                    file: "a.txt",
+                    error,
+                },
+            ] {
+                let text = status.text(Lang::Ja);
+                assert_eq!(text.matches(NOTE).count(), 1, "{text}");
+                assert!(text.contains("denied"), "{text}");
+            }
+        }
+        // 外側に注記のない文と、エラーだけの表示では、内側の注記を残す
+        for error in &errors[..errors.len() - 1] {
+            let shown = error.text(Lang::Ja);
+            assert_eq!(shown.matches(NOTE).count(), 1, "{shown}");
+            for status in [
+                Status::ImageSaveFailed { error: &shown },
+                Status::CouldNotSave { error: &shown },
+            ] {
+                let text = status.text(Lang::Ja);
+                assert_eq!(text.matches(NOTE).count(), 1, "{text}");
+            }
+        }
+        assert_eq!(
+            Status::StructureSaveFailed {
+                error: &UiError::WriteStructureFile(body())
+            }
+            .text(Lang::Ja),
+            "構造を書き出せませんでした (保存されていません): 構造ファイルに書き込めませんでした: denied"
+        );
     }
 
     #[test]

@@ -283,7 +283,7 @@ pub enum Message {
     },
     WorkspaceFileOpened(Result<Option<(String, Option<std::path::PathBuf>, String)>, String>),
     WorkspaceFileSaved(Result<Option<(String, Option<std::path::PathBuf>)>, String>),
-    StructureExported(Result<Option<(String, Option<std::path::PathBuf>)>, String>),
+    StructureExported(Result<Option<(String, Option<std::path::PathBuf>)>, UiError>),
     /// SVG の書き出しのダイアログの操作
     SvgDialog(crate::svg_export::SvgDialogAction),
     /// PNG の書き出しのダイアログの操作

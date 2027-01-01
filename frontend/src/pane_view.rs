@@ -859,6 +859,16 @@ pub fn tab_bar_scroll_id(pane: PaneKind) -> iced::widget::Id {
     iced::widget::Id::from(format!("yui-tab-bar-{}", pane.key()))
 }
 
+/// タブと区画の見出しの文字の折り返し方。ドックは狭くなるので、区画より長いときは折り返して中に収める。
+/// エディタのグループは折り返さない（タブは横にスクロールする）
+pub fn title_wrapping(pane: PaneKind) -> iced::widget::text::Wrapping {
+    if matches!(pane, PaneKind::Group(_)) {
+        iced::widget::text::Wrapping::None
+    } else {
+        iced::widget::text::Wrapping::WordOrGlyph
+    }
+}
+
 /// 汎用タブバーUIウィジェットの構築。入りきらないタブは、エディタのグループでは横にスクロールし、
 /// ドックでは折り返す。
 ///
@@ -879,6 +889,7 @@ pub fn view_tab_bar<'a, Message: Clone + 'a>(
     let palette = crate::ui_style::palette();
     let ui = crate::ui_style::ui_settings();
     let (tab_style, font_size) = (ui.tab_style, ui.tab_font_size);
+    let wrapping = title_wrapping(pane);
     let mut tab_buttons: Vec<Element<'a, Message>> = Vec::new();
     for (idx, &view) in pane_state.views.iter().enumerate() {
         let label = label_of(view);
@@ -896,16 +907,10 @@ pub fn view_tab_bar<'a, Message: Clone + 'a>(
         };
         // 押したことは、ボタンではなく中の `mouse_area` で受ける（ボタンは、離したときにしか知らせないため）。
         // ボタンは、マウスが乗ったときの色のために残す。余白を 0 にして、`mouse_area` がタブ全体を覆うようにする。
-        let label = mouse_area(
-            container(
-                text(label)
-                    .size(font_size)
-                    .wrapping(iced::widget::text::Wrapping::None),
-            )
-            .padding(padding),
-        )
-        .on_press(on_select(pane, view))
-        .on_enter(on_hover(pane, view));
+        let label =
+            mouse_area(container(text(label).size(font_size).wrapping(wrapping)).padding(padding))
+                .on_press(on_select(pane, view))
+                .on_enter(on_hover(pane, view));
         let btn = button(label)
             .on_press(on_select(pane, view))
             .padding(0)
@@ -966,6 +971,7 @@ pub fn view_tab_bar<'a, Message: Clone + 'a>(
     let tabs = container(strip)
         .width(Fill)
         .padding([2, 6])
+        .clip(true)
         .style(move |_theme| crate::ui_style::tab_bar_style(&palette));
     // 帯の下に、細い区切り線
     column![tabs, crate::ui_style::menu_separator(palette)].into()
