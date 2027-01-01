@@ -121,13 +121,14 @@ pub fn create_empty_state() -> AppState {
     state
 }
 
+use crate::i18n::error::UiError;
 use crate::pane_view;
 
 /// YAML 文字列から AppState およびペイン構成を復元する純粋関数（File -> Open）
 #[allow(dead_code)]
 pub fn import_workspace_from_yaml(
     yaml_str: &str,
-) -> Result<(AppState, crate::pane_view::PaneLayout), String> {
+) -> Result<(AppState, crate::pane_view::PaneLayout), UiError> {
     pane_view::import_workspace_from_yaml_str(yaml_str)
 }
 
@@ -135,20 +136,20 @@ pub fn import_workspace_from_yaml(
 pub fn export_workspace_to_yaml(
     state: &AppState,
     pane_views: &crate::pane_view::PaneLayout,
-) -> Result<String, String> {
+) -> Result<String, UiError> {
     pane_view::export_workspace_to_yaml_str(state, pane_views)
 }
 
 /// YAML 文字列から AppState を復元する互換関数（旧形式フォールバック対応）
 #[allow(dead_code)]
-pub fn import_yaml_to_app_state(yaml_str: &str) -> Result<AppState, String> {
+pub fn import_yaml_to_app_state(yaml_str: &str) -> Result<AppState, UiError> {
     let (state, _) = pane_view::import_workspace_from_yaml_str(yaml_str)?;
     Ok(state)
 }
 
 /// AppState を YAML 文字列へシリアライズする互換関数
 #[allow(dead_code)]
-pub fn export_app_state_to_yaml(state: &AppState) -> Result<String, String> {
+pub fn export_app_state_to_yaml(state: &AppState) -> Result<String, UiError> {
     let default_views = pane_view::default_pane_views();
     pane_view::export_workspace_to_yaml_str(state, &default_views)
 }

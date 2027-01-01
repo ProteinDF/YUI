@@ -11,6 +11,7 @@ use iced::Task;
 use serde_json::{Value, json};
 
 use crate::app::Message;
+use crate::i18n::error::PluginReason;
 use crate::menu::{
     CommandInvocation, CommandItem, CommandRegistry, ItemStyle, MenuContext, MenuItem,
     MenuRegistry, MenuTarget, location,
@@ -43,26 +44,29 @@ pub fn contribution_from_register(
     plugin: &str,
     commands: Vec<String>,
     wire_items: Vec<protocol::MenuItem>,
-) -> Result<Contribution, String> {
+) -> Result<Contribution, PluginReason> {
     let prefix = format!("plugin.{plugin}.");
     for id in &commands {
         if !id.starts_with(&prefix) || id.len() == prefix.len() {
-            return Err(format!("command id '{id}' must start with '{prefix}'"));
+            return Err(PluginReason::CommandPrefix {
+                id: id.clone(),
+                prefix,
+            });
         }
     }
     let mut items = Vec::new();
     for item in wire_items {
         if !location::ALL.contains(&item.location.as_str()) {
-            return Err(format!("unknown menu location '{}'", item.location));
+            return Err(PluginReason::UnknownLocation(item.location));
         }
         if !commands.contains(&item.command) {
-            return Err(format!(
-                "menu item '{}' uses command '{}', which the plugin did not add",
-                item.label, item.command
-            ));
+            return Err(PluginReason::ItemCommandNotAdded {
+                label: item.label,
+                command: item.command,
+            });
         }
-        let order = i32::try_from(item.order)
-            .map_err(|_| format!("menu item '{}': the order is out of range", item.label))?;
+        let order =
+            i32::try_from(item.order).map_err(|_| PluginReason::OrderRange(item.label.clone()))?;
         items.push(ItemSpec {
             location: item.location,
             order,
@@ -81,7 +85,7 @@ pub fn contribution_from_register(
 /// 読み込めたプラグインの登録（起動の時に入り、アプリを作るときに受け口へ入る）
 static LOADED: Mutex<Vec<Contribution>> = Mutex::new(Vec::new());
 /// 失敗して、外されたプラグインと、その理由
-static FAILED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static FAILED: Mutex<BTreeMap<String, PluginReason>> = Mutex::new(BTreeMap::new());
 
 pub fn record_loaded(contribution: Contribution) {
     if let Ok(mut loaded) = LOADED.lock() {
@@ -96,14 +100,15 @@ pub fn is_failed(plugin: &str) -> bool {
 }
 
 /// 実行中に失敗して外されたプラグインの理由（一覧の表示に使う）
-pub fn failure_reason(plugin: &str) -> Option<String> {
+pub fn failure_reason(plugin: &str) -> Option<PluginReason> {
     FAILED.lock().ok()?.get(plugin).cloned()
 }
 
-/// プラグインを失敗にして外す。理由は `plugin.log` に書く（書けなくても外すのは変えない）。
-pub fn mark_failed(plugin: &str, reason: &str) {
+/// プラグインを失敗にして外す。理由は `plugin.log` に英語で書く（書けなくても外すのは変えない）。
+pub fn mark_failed(plugin: &str, reason: impl Into<PluginReason>) {
+    let reason = reason.into();
     if let Ok(mut failed) = FAILED.lock() {
-        failed.insert(plugin.to_string(), reason.to_string());
+        failed.insert(plugin.to_string(), reason.clone());
     }
     // 失敗したプラグインのプロセスは、残さずに止める
     crate::plugins::stop_plugin(plugin);
@@ -209,14 +214,14 @@ pub fn run(plugin: String, id: String, payload: Value) -> Task<Message> {
     std::thread::spawn(move || {
         let outcome = reply
             .recv()
-            .map_err(|_| CommandError::Lost("the plugin process stopped".to_string()))
+            .map_err(|_| CommandError::Lost(PluginReason::ProcessStopped))
             .and_then(command_outcome);
         let _ = tx.send(outcome);
     });
     Task::perform(
         async move {
             done.await
-                .unwrap_or_else(|_| Err(CommandError::Lost("the command was lost".into())))
+                .unwrap_or(Err(CommandError::Lost(PluginReason::CommandLost)))
         },
         move |result| Message::PluginCommandDone { plugin, result },
     )
@@ -377,6 +382,6 @@ mod tests {
         finish("rejecting", CommandError::Rejected("boom".into()));
         assert!(!is_failed("rejecting"));
         finish("vanishing", CommandError::Lost("exited".into()));
-        assert_eq!(failure_reason("vanishing").as_deref(), Some("exited"));
+        assert_eq!(failure_reason("vanishing"), Some("exited".into()));
     }
 }

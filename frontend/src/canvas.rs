@@ -7,6 +7,7 @@
 use iced::widget::{row, text, text_input};
 use iced::{Alignment, Element, Length};
 
+use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, tr};
 use crate::ui_style::palette;
 use crate::viewport::camera::fit_camera_to_points;
@@ -107,21 +108,24 @@ impl CanvasOptions {
 
     /// 画像の大きさ（幅、高さ）。`width` は、`Custom` 以外のときの幅。`Custom` は、指定の幅と高さ。
     /// 範囲（`MIN_SIDE`〜`MAX_SIDE`）に入らなければ、理由つきのエラー。
-    pub fn size(&self, width: u32, pane_aspect: f32) -> Result<(u32, u32), String> {
+    pub fn size(&self, width: u32, pane_aspect: f32) -> Result<(u32, u32), UiError> {
         let (w, h) = match self.shape.aspect(pane_aspect) {
             None => (self.custom_width, self.custom_height),
             Some(aspect) => {
                 if !(aspect.is_finite() && aspect > 0.0) {
-                    return Err("The view has no usable size.".to_string());
+                    return Err(UiError::ViewNoUsableSize);
                 }
                 (width, (width as f32 / aspect).round() as u32)
             }
         };
         let ok = |v: u32| (MIN_SIDE..=MAX_SIDE).contains(&v);
         if !ok(w) || !ok(h) {
-            return Err(format!(
-                "The image size {w} x {h} is out of range ({MIN_SIDE} to {MAX_SIDE} px on each side)."
-            ));
+            return Err(UiError::ImageOutOfRange {
+                width: w,
+                height: h,
+                min: MIN_SIDE,
+                max: MAX_SIDE,
+            });
         }
         Ok((w, h))
     }

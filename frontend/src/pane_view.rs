@@ -13,6 +13,7 @@ use yui_core::state::AppState;
 
 use crate::PaneKind;
 use crate::app::GroupId;
+use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, tr};
 use crate::text_editor_pane::DocumentId;
 use iced::widget::pane_grid::Axis;
@@ -1075,17 +1076,17 @@ pub struct SavedWorkspaceState {
 pub fn export_workspace_to_yaml_str(
     app_state: &AppState,
     pane_views: &PaneLayout,
-) -> Result<String, String> {
+) -> Result<String, UiError> {
     let saved = SavedWorkspaceState {
         app_state: app_state.clone(),
         pane_views: pane_views_for_saving(pane_views),
         editor_layout: is_editor_split(pane_views).then(|| pane_views.editor().into()),
     };
-    serde_yaml::to_string(&saved).map_err(|e| format!("YAML export error: {e}"))
+    serde_yaml::to_string(&saved).map_err(|e| UiError::YamlExport(e.to_string()))
 }
 
 /// YAML 文字列から AppState とペイン構成を復元する純粋関数（旧形式フォールバック対応）
-pub fn import_workspace_from_yaml_str(yaml_str: &str) -> Result<(AppState, PaneLayout), String> {
+pub fn import_workspace_from_yaml_str(yaml_str: &str) -> Result<(AppState, PaneLayout), UiError> {
     // 1. 新形式（SavedWorkspaceState: AppState + pane_views）でのデシリアライズを試行
     match serde_yaml::from_str::<SavedWorkspaceState>(yaml_str) {
         Ok(mut saved) => {
@@ -1102,9 +1103,8 @@ pub fn import_workspace_from_yaml_str(yaml_str: &str) -> Result<(AppState, PaneL
         }
         Err(_) => {
             // 2. 旧形式（AppState 単体）でのパース試行
-            let mut state: AppState = serde_yaml::from_str(yaml_str).map_err(|e| {
-                format!("Failed to parse YAML (neither new nor legacy format): {e}")
-            })?;
+            let mut state: AppState = serde_yaml::from_str(yaml_str)
+                .map_err(|e| UiError::YamlNeitherFormat(e.to_string()))?;
             state.sync_molecule_from_atom_group();
             Ok((state, default_pane_views()))
         }

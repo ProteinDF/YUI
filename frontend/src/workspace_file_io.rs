@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, tr};
 use crate::menu_bar;
 use yui_core::atom_group::AtomGroup;
@@ -41,9 +42,9 @@ pub struct LoadedWorkspace {
 }
 
 /// YAML文字列から新しいワークスペース状態を復元する純粋関数。
-pub fn apply_loaded_workspace_yaml(yaml_content: &str) -> Result<LoadedWorkspace, String> {
+pub fn apply_loaded_workspace_yaml(yaml_content: &str) -> Result<LoadedWorkspace, UiError> {
     let (imported_state, imported_views) = menu_bar::import_workspace_from_yaml(yaml_content)
-        .map_err(|e| format!("Failed to parse workspace YAML: {e}"))?;
+        .map_err(|e| UiError::WorkspaceYaml(Box::new(e)))?;
     Ok(LoadedWorkspace {
         state: imported_state,
         pane_views: imported_views,
@@ -68,8 +69,13 @@ pub async fn open_workspace_file_dialog(
     let path = None;
 
     let bytes = handle.read().await;
-    let content = String::from_utf8(bytes)
-        .map_err(|_| format!("'{file_name}' is not a valid UTF-8 YAML file"))?;
+    let content = String::from_utf8(bytes);
+    let content = content.map_err(|_| {
+        UiError::NotUtf8YamlFile {
+            name: file_name.clone(),
+        }
+        .text(lang)
+    })?;
 
     Ok(Some((file_name, path, content)))
 }
@@ -99,7 +105,7 @@ pub async fn save_workspace_file_as(
     let path = None;
 
     if let Err(e) = handle.write(yaml_content.as_bytes()).await {
-        return Err(format!("Failed to write file: {e}"));
+        return Err(UiError::WriteFile(e.to_string()).text(lang));
     }
 
     Ok(Some((file_name, path)))
@@ -124,7 +130,7 @@ pub async fn save_workspace_file(
                     .unwrap_or_else(|| "workspace.yaml".to_string());
                 return Ok(Some((name, Some(path))));
             }
-            Err(e) => return Err(format!("Failed to save file: {e}")),
+            Err(e) => return Err(UiError::SaveFile(e.to_string()).text(lang)),
         }
     }
 
@@ -138,18 +144,14 @@ pub async fn save_workspace_file(
 /// - mmCIF: `.cif`, `.mmcif`
 pub fn resolve_structure_export_format(
     path_or_filename: &str,
-) -> Result<StructureExportFormat, String> {
+) -> Result<StructureExportFormat, UiError> {
     StructureExportFormat::from_extension(
         Path::new(path_or_filename)
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or(""),
     )
-    .ok_or_else(|| {
-        format!(
-            "Unsupported structure export format for '{path_or_filename}'. Supported extensions: .pdb, .cif, .mmcif, .ent"
-        )
-    })
+    .ok_or_else(|| UiError::UnsupportedStructureFormat(path_or_filename.to_string()))
 }
 
 /// 構造ファイル（PDB / mmCIF）を保存する非同期関数。
@@ -173,7 +175,7 @@ pub async fn export_structure_file(
     };
 
     let file_name = handle.file_name();
-    let format = resolve_structure_export_format(&file_name)?;
+    let format = resolve_structure_export_format(&file_name).map_err(|e| e.text(lang))?;
     let content = export_structure_to_string(&atom_group, format)?;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -182,7 +184,7 @@ pub async fn export_structure_file(
     let path = None;
 
     if let Err(e) = handle.write(content.as_bytes()).await {
-        return Err(format!("Failed to write structure file: {e}"));
+        return Err(UiError::WriteStructureFile(e.to_string()).text(lang));
     }
 
     Ok(Some((file_name, path)))
@@ -270,10 +272,19 @@ mod tests {
         let invalid_yaml = "not a valid workspace yaml: [unclosed";
         let result = apply_loaded_workspace_yaml(invalid_yaml);
         assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(error.contains("Failed to parse workspace YAML"));
+        // 前置きは訳し、ライブラリの本文は英語のまま後ろに付く
+        let en = error.text(Lang::En);
+        let body = en
+            .rsplit_once("legacy format): ")
+            .expect("the body follows the YUI prefix")
+            .1;
+        let ja = error.text(Lang::Ja);
         assert!(
-            result
-                .unwrap_err()
-                .contains("Failed to parse workspace YAML")
+            ja.starts_with("ワークスペースの YAML を解析できませんでした: "),
+            "{ja}"
         );
+        assert!(ja.ends_with(body), "{ja}");
     }
 }

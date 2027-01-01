@@ -8,6 +8,7 @@ use std::path::Path;
 use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text};
 use iced::{Alignment, Element, Fill, Length};
 
+use crate::i18n::error::PluginReason;
 use crate::i18n::{self, Lang, Msg, tr};
 use crate::menu::{
     CommandInvocation, CommandItem, CommandRegistry, ItemStyle, MenuItem, MenuRegistry, location,
@@ -38,21 +39,21 @@ pub enum State {
     /// 無効（読まない）
     Disabled,
     /// 失敗した（理由つき）。読めなかったフォルダーもこれ。
-    Failed(String),
+    Failed(PluginReason),
 }
 
 /// 状態を決める。実行中の失敗が最優先、次に読めなかったフォルダー、そのあと有効かどうかと起動の結果。
 pub fn state_of(
     enabled: bool,
-    invalid: Option<&str>,
-    startup: Option<&Result<(), String>>,
-    runtime_failure: Option<&str>,
+    invalid: Option<&PluginReason>,
+    startup: Option<&Result<(), PluginReason>>,
+    runtime_failure: Option<&PluginReason>,
 ) -> State {
     if let Some(reason) = runtime_failure {
-        return State::Failed(reason.to_string());
+        return State::Failed(reason.clone());
     }
     if let Some(reason) = invalid {
-        return State::Failed(reason.to_string());
+        return State::Failed(reason.clone());
     }
     if !enabled {
         return State::Disabled;
@@ -66,7 +67,7 @@ pub fn state_of(
 
 /// 一覧を作る。`dir` のフォルダーと、設定に書かれた名前（フォルダーがないもの）を、名前の順に並べる。
 pub fn rows(dir: Option<&Path>, configured: &[String]) -> Vec<Row> {
-    let mut found: Vec<(String, Result<plugins::Manifest, String>)> = Vec::new();
+    let mut found: Vec<(String, Result<plugins::Manifest, PluginReason>)> = Vec::new();
     if let Some(dir) = dir
         && let Ok(entries) = std::fs::read_dir(dir)
     {
@@ -77,14 +78,14 @@ pub fn rows(dir: Option<&Path>, configured: &[String]) -> Vec<Row> {
             let name = entry.file_name().to_string_lossy().into_owned();
             let manifest = match std::fs::read_to_string(entry.path().join("plugin.yaml")) {
                 Ok(text) => plugins::parse_manifest(&text, &name),
-                Err(e) => Err(format!("cannot read plugin.yaml ({e})")),
+                Err(e) => Err(PluginReason::CannotReadYaml(e.to_string())),
             };
             found.push((name, manifest));
         }
     }
     for name in configured {
         if !found.iter().any(|(n, _)| n == name) {
-            found.push((name.clone(), Err("no plugin folder with this name".into())));
+            found.push((name.clone(), Err(PluginReason::NoFolder)));
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -100,9 +101,9 @@ pub fn rows(dir: Option<&Path>, configured: &[String]) -> Vec<Row> {
             let runtime = plugin_menu::failure_reason(&name);
             let state = state_of(
                 enabled,
-                invalid.as_deref(),
+                invalid.as_ref(),
                 startup.as_ref(),
-                runtime.as_deref(),
+                runtime.as_ref(),
             );
             Row {
                 name,
@@ -225,7 +226,10 @@ fn plugin_row<'a, Message: 'a + Clone>(
         State::Loaded => (tr(lang, Msg::PluginLoaded).to_string(), p.text_secondary),
         State::Enabled => (tr(lang, Msg::PluginEnabled).to_string(), p.text_secondary),
         State::Disabled => (tr(lang, Msg::PluginDisabled).to_string(), p.text_disabled),
-        State::Failed(reason) => (i18n::plugin_failed_label(lang, reason), p.text_muted),
+        State::Failed(reason) => (
+            i18n::plugin_failed_label(lang, &reason.text(lang)),
+            p.text_muted,
+        ),
     };
     let meta = if r.version.is_empty() {
         String::new()
@@ -277,11 +281,11 @@ mod tests {
             State::Failed("boom".into())
         );
         assert_eq!(
-            state_of(false, Some("bad yaml"), None, None),
+            state_of(false, Some(&"bad yaml".into()), None, None),
             State::Failed("bad yaml".into())
         );
         assert_eq!(
-            state_of(true, None, Some(&Ok(())), Some("command failed")),
+            state_of(true, None, Some(&Ok(())), Some(&"command failed".into())),
             State::Failed("command failed".into())
         );
     }

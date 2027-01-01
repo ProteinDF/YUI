@@ -5,6 +5,7 @@
 //! 3D で選んだ原子を点の強調にする（選択は 3D と共通の `Yui.selection`）。
 
 use super::{Message, Yui};
+use crate::i18n::status::Status;
 use crate::i18n::{Msg, atoms_match_label, not_linked_label, plot_note_label, tr};
 use crate::pane_view::{self, PlotKind};
 use crate::status_bar::StatusMessage;
@@ -39,7 +40,13 @@ pub async fn open_plot_dialog(lang: crate::i18n::Lang) -> Result<Option<(String,
     };
     let name = handle.file_name();
     let bytes = handle.read().await;
-    let json = String::from_utf8(bytes).map_err(|e| format!("'{name}' is not UTF-8 text: {e}"))?;
+    let json = String::from_utf8(bytes).map_err(|e| {
+        crate::i18n::error::UiError::NotUtf8 {
+            name: name.clone(),
+            error: e.to_string(),
+        }
+        .text(lang)
+    })?;
     Ok(Some((name, json)))
 }
 
@@ -52,25 +59,36 @@ impl Yui {
             Ok(Some(file)) => file,
             Ok(None) => return,
             Err(e) => {
-                self.status_message = Some(StatusMessage::error(format!(
-                    "Failed to open the plot: {e}"
-                )));
+                self.status_message = Some(StatusMessage::error(
+                    Status::PlotOpenFailed {
+                        file: None,
+                        error: &e,
+                    }
+                    .text(self.lang),
+                ));
                 return;
             }
         };
         let plot = match parse_pytools_plot(&json) {
             Ok(plot) => plot,
             Err(e) => {
-                self.status_message = Some(StatusMessage::error(format!(
-                    "Failed to open the plot '{file_name}': {e}"
-                )));
+                self.status_message = Some(StatusMessage::error(
+                    Status::PlotOpenFailed {
+                        file: Some(&file_name),
+                        error: &e.to_string(),
+                    }
+                    .text(self.lang),
+                ));
                 return;
             }
         };
-        self.status_message = Some(StatusMessage::info(format!(
-            "Opened the plot '{file_name}' ({} points)",
-            plot.plot.point_count()
-        )));
+        self.status_message = Some(StatusMessage::info(
+            Status::PlotOpened {
+                file: &file_name,
+                points: plot.plot.point_count(),
+            }
+            .text(self.lang),
+        ));
         self.pytools_plot = Some(PytoolsPlotState {
             file_name,
             plot: Rc::new(plot),
@@ -107,8 +125,11 @@ impl Yui {
     pub(super) fn pytools_plot_is_linked(&mut self) -> bool {
         let reason = match self.pytools_atom_map().as_deref() {
             Some(Ok(_)) => return true,
-            Some(Err(e)) => format!("Not linked to the structure: {e}"),
-            None => "Open a structure that matches the plot to select atoms".to_string(),
+            Some(Err(e)) => Status::PlotNotLinked {
+                error: &e.to_string(),
+            }
+            .text(self.lang),
+            None => Status::PlotNeedsStructure.text(self.lang),
         };
         self.status_message = Some(StatusMessage::warning(reason));
         false

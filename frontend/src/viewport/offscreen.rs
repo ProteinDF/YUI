@@ -10,6 +10,7 @@ use iced::widget::shader::{Pipeline, Primitive, Viewport};
 
 use super::pipeline::ViewportPipeline;
 use super::primitive::ViewportPrimitive;
+use crate::i18n::error::UiError;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -22,7 +23,7 @@ pub struct OffscreenGpu {
 }
 
 /// アダプターとデバイスを用意する。なければ、理由つきのエラー。
-pub async fn request_gpu() -> Result<OffscreenGpu, String> {
+pub async fn request_gpu() -> Result<OffscreenGpu, UiError> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
@@ -31,7 +32,7 @@ pub async fn request_gpu() -> Result<OffscreenGpu, String> {
             compatible_surface: None,
         })
         .await
-        .map_err(|e| format!("No graphics adapter was found: {e}"))?;
+        .map_err(|e| UiError::NoGraphicsAdapter(e.to_string()))?;
     let info = adapter.get_info();
     // 大きな画像のために、アダプターの限界まで使えるようにする
     let (device, queue) = adapter
@@ -40,7 +41,7 @@ pub async fn request_gpu() -> Result<OffscreenGpu, String> {
             ..wgpu::DeviceDescriptor::default()
         })
         .await
-        .map_err(|e| format!("The graphics device could not be created: {e}"))?;
+        .map_err(|e| UiError::NoGraphicsDevice(e.to_string()))?;
     Ok(OffscreenGpu {
         device,
         queue,
@@ -54,7 +55,7 @@ pub async fn render_rgba(
     primitive: &ViewportPrimitive,
     width: u32,
     height: u32,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, UiError> {
     let mut pipeline = ViewportPipeline::new(&gpu.device, &gpu.queue, FORMAT);
     render_rgba_with(gpu, &mut pipeline, primitive, width, height).await
 }
@@ -66,7 +67,7 @@ pub struct OffscreenRenderer {
 }
 
 impl OffscreenRenderer {
-    pub async fn new() -> Result<Self, String> {
+    pub async fn new() -> Result<Self, UiError> {
         let gpu = request_gpu().await?;
         let pipeline = ViewportPipeline::new(&gpu.device, &gpu.queue, FORMAT);
         Ok(Self { gpu, pipeline })
@@ -78,7 +79,7 @@ impl OffscreenRenderer {
         primitive: &ViewportPrimitive,
         width: u32,
         height: u32,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, UiError> {
         render_rgba_with(&self.gpu, &mut self.pipeline, primitive, width, height).await
     }
 }
@@ -89,12 +90,10 @@ async fn render_rgba_with(
     primitive: &ViewportPrimitive,
     width: u32,
     height: u32,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, UiError> {
     let max = gpu.device.limits().max_texture_dimension_2d;
     if width == 0 || height == 0 || width > max || height > max {
-        return Err(format!(
-            "The image size {width} x {height} is not supported (the limit is {max} px)"
-        ));
+        return Err(UiError::ImageSizeUnsupported { width, height, max });
     }
     let bounds = Rectangle::new(
         iced::Point::ORIGIN,
@@ -189,10 +188,10 @@ async fn render_rgba_with(
     #[cfg(not(target_arch = "wasm32"))]
     gpu.device
         .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| format!("The graphics device failed while drawing: {e}"))?;
+        .map_err(|e| UiError::DrawFailed(e.to_string()))?;
     rx.await
-        .map_err(|_| "The image readback was cancelled".to_string())?
-        .map_err(|e| format!("The image could not be read back: {e}"))?;
+        .map_err(|_| UiError::ReadbackCancelled)?
+        .map_err(|e| UiError::ReadbackFailed(e.to_string()))?;
     let mapped = slice.get_mapped_range();
     let mut out = Vec::with_capacity((row_bytes * height) as usize);
     for row in mapped.chunks_exact(padded_row as usize) {
@@ -269,7 +268,7 @@ pub fn downsample_box(
 }
 
 /// RGBA の画素列を PNG にする
-pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, UiError> {
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
@@ -277,10 +276,10 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Strin
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder
             .write_header()
-            .map_err(|e| format!("The PNG could not be written: {e}"))?;
+            .map_err(|e| UiError::PngEncode(e.to_string()))?;
         writer
             .write_image_data(rgba)
-            .map_err(|e| format!("The PNG could not be written: {e}"))?;
+            .map_err(|e| UiError::PngEncode(e.to_string()))?;
     }
     Ok(out)
 }
@@ -292,7 +291,7 @@ pub async fn render_png(
     width: u32,
     height: u32,
     supersample: u32,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32), UiError> {
     let transparent = !primitive.draw_background;
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -307,7 +306,7 @@ pub async fn render_png(
             ))
         })
         .await
-        .map_err(|e| format!("The image could not be rendered: {e}"))?
+        .map_err(|e| UiError::ImageRender(e.to_string()))?
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -339,10 +338,13 @@ async fn render_rgba_for_eye(
     height: u32,
     factor: u32,
     transparent: bool,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32), UiError> {
     let rgba = render_rgba(gpu, primitive, width * factor, height * factor)
         .await
-        .map_err(|e| format!("{e} (adapter: {})", gpu.info))?;
+        .map_err(|e| UiError::WithAdapter {
+            error: Box::new(e),
+            adapter: gpu.info.clone(),
+        })?;
     Ok(downsample_box(
         &rgba,
         width * factor,
@@ -358,7 +360,7 @@ async fn render_png_inner(
     height: u32,
     supersample: u32,
     transparent: bool,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32), UiError> {
     let gpu = request_gpu().await?;
     let max = gpu.device.limits().max_texture_dimension_2d;
     let factor = fit_supersample(width, height, supersample, max);
@@ -375,7 +377,7 @@ pub async fn render_stereo_png(
     height: u32,
     supersample: u32,
     mode: crate::stereo::StereoMode,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32), UiError> {
     let transparent = !left.draw_background;
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -391,7 +393,7 @@ pub async fn render_stereo_png(
             ))
         })
         .await
-        .map_err(|e| format!("The image could not be rendered: {e}"))?
+        .map_err(|e| UiError::ImageRender(e.to_string()))?
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -407,7 +409,7 @@ async fn render_stereo_png_inner(
     supersample: u32,
     transparent: bool,
     mode: crate::stereo::StereoMode,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32), UiError> {
     let gpu = request_gpu().await?;
     let max = gpu.device.limits().max_texture_dimension_2d;
     let factor = fit_supersample(width, height, supersample, max);

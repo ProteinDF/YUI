@@ -10,6 +10,7 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::canvas::{CanvasAction, CanvasOptions, dialog_label_width};
+use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, tr};
 use crate::stereo::{StereoAction, StereoMode, StereoOptions};
 use crate::viewport::primitive::ViewportPrimitive;
@@ -207,17 +208,18 @@ pub async fn export_png_file(
     };
     let file_name = handle.file_name();
 
-    let (png, _, _) = match input {
+    let rendered = match input {
         PngExportInput::Mono(primitive) => {
-            crate::viewport::offscreen::render_png(*primitive, width, height, smoothing).await?
+            crate::viewport::offscreen::render_png(*primitive, width, height, smoothing).await
         }
         PngExportInput::Stereo { left, right, mode } => {
             crate::viewport::offscreen::render_stereo_png(
                 *left, *right, width, height, smoothing, mode,
             )
-            .await?
+            .await
         }
     };
+    let (png, _, _) = rendered.map_err(|e| e.text(lang))?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let path = Some(handle.path().to_path_buf());
@@ -227,7 +229,7 @@ pub async fn export_png_file(
     handle
         .write(&png)
         .await
-        .map_err(|e| format!("Failed to write PNG file: {e}"))?;
+        .map_err(|e| UiError::WritePngFile(e.to_string()).text(lang))?;
     Ok(Some((file_name, path)))
 }
 

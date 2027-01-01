@@ -5,6 +5,7 @@
 use super::{Message, Yui};
 #[cfg(not(target_arch = "wasm32"))]
 use super::{StereoViewState, has_structure};
+use crate::i18n::status::Status;
 use crate::status_bar::StatusMessage;
 use crate::stereo::{STEREO_NOTICE_DURATION, StereoViewKey};
 use iced::Task;
@@ -15,7 +16,7 @@ impl Yui {
         #[cfg(target_arch = "wasm32")]
         {
             self.status_message = Some(StatusMessage::warning(
-                "Stereo View is not available in browser environment.".to_string(),
+                Status::StereoUnavailableInBrowser.text(self.lang),
             ));
             Task::none()
         }
@@ -23,7 +24,7 @@ impl Yui {
         {
             if !has_structure(&self.state) {
                 self.status_message = Some(StatusMessage::warning(
-                    "No structure loaded for Stereo View.".to_string(),
+                    Status::NoStructureForStereo.text(self.lang),
                 ));
                 return Task::none();
             }

@@ -16,10 +16,11 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::child::{ChildPlugin, CommandError, CommandOutcome};
+use crate::i18n::error::PluginReason;
 use crate::plugins::{Launch, STOP_GRACE, append_log};
 
 /// アプリが終わりかけているときの、呼び出しの失敗の理由
-const QUITTING: &str = "YUI is quitting";
+const QUITTING: PluginReason = PluginReason::Quitting;
 /// 失敗の理由に使う標準エラーの最後の行を、待つ時間
 const STDERR_WAIT: Duration = Duration::from_millis(500);
 
@@ -145,11 +146,11 @@ impl OnDemandPlugin {
     /// 新しいプロセスで、コマンドを 1 回実行する。結果は、返した受け口に 1 回だけ届く（待つのは別のスレッド）。
     pub fn call(&self, command: &str, target: Value, args: Value) -> Receiver<CommandOutcome> {
         let (tx, rx) = mpsc::channel();
-        let refuse = |reason: String| {
+        let refuse = |reason: PluginReason| {
             let _ = tx.send(Err(CommandError::Rejected(reason)));
         };
         let Some(call) = self.calls.begin() else {
-            refuse(QUITTING.into());
+            refuse(QUITTING);
             return rx;
         };
         let (launch, command, reply) = (self.launch.clone(), command.to_string(), tx.clone());
@@ -157,7 +158,7 @@ impl OnDemandPlugin {
             .name("plugin-call".into())
             .spawn(move || run_call(&call, &launch, &command, target, args, &reply));
         if let Err(e) = started {
-            refuse(format!("cannot start a thread for the plugin ({e})"));
+            refuse(PluginReason::CannotStartThread(e.to_string()));
         }
         rx
     }
@@ -173,7 +174,7 @@ fn run_call(
     args: Value,
     reply: &mpsc::Sender<CommandOutcome>,
 ) {
-    let fail = |reason: String| {
+    let fail = |reason: PluginReason| {
         append_log(
             &launch.log,
             &format!("{}: {command} failed: {reason}", launch.manifest.name),
@@ -185,7 +186,7 @@ fn run_call(
         Err(reason) => return fail(reason),
     };
     if !call.attach(&plugin) {
-        fail(QUITTING.into());
+        fail(QUITTING);
         plugin.shutdown(Duration::ZERO);
         return;
     }
@@ -195,12 +196,12 @@ fn run_call(
         .and_then(|_| launch.confirm(&plugin));
     match ready {
         // アプリを終えるために止めたときは、プロセスの側の理由ではない
-        Err(_) if call.is_quitting() => fail(QUITTING.into()),
+        Err(_) if call.is_quitting() => fail(QUITTING),
         Err(reason) => fail(reason),
         // コマンドに時間制限はない。プロセスが終わるか、止められるか、通信が切れれば、失敗が届く。プロセスが
         // 残した別のプロセスが標準出力を持っていても、終わったことは `ChildPlugin` が見つける。
         Ok(()) => match plugin.invoke(command, target, args).recv() {
-            Ok(Err(CommandError::Lost(_))) | Err(_) if call.is_quitting() => fail(QUITTING.into()),
+            Ok(Err(CommandError::Lost(_))) | Err(_) if call.is_quitting() => fail(QUITTING),
             Ok(Err(CommandError::Lost(_))) | Err(_) => fail(lost_reason(&plugin)),
             // エラー応答は、`ChildPlugin` がログに書いている
             Ok(outcome) => {
@@ -212,11 +213,9 @@ fn run_call(
 }
 
 /// 応答の前に、プロセスが終わったか、通信が切れたときの理由（標準エラーの最後の行を添える）
-fn lost_reason(plugin: &ChildPlugin) -> String {
-    let reason = "the connection to the plugin process ended before it answered";
-    match plugin.stderr_tail(STDERR_WAIT).last() {
-        Some(line) => format!("{reason} ({line})"),
-        None => reason.into(),
+fn lost_reason(plugin: &ChildPlugin) -> PluginReason {
+    PluginReason::ConnectionEnded {
+        line: plugin.stderr_tail(STDERR_WAIT).last().cloned(),
     }
 }
 
@@ -337,7 +336,7 @@ mod tests {
 
     fn rejected(outcome: CommandOutcome) -> String {
         match outcome {
-            Err(CommandError::Rejected(reason)) => reason,
+            Err(CommandError::Rejected(reason)) => reason.to_string(),
             other => panic!("expected a failure of this call only, got {other:?}"),
         }
     }
@@ -487,12 +486,15 @@ mod tests {
         assert!(setup.calls.stop(WAIT));
         // 戻った時点で、結果は届き、プロセスは残っていない
         for (pid, rx) in running {
-            assert_eq!(rejected(rx.try_recv().expect("an answer")), QUITTING);
+            assert_eq!(
+                rejected(rx.try_recv().expect("an answer")),
+                QUITTING.to_string()
+            );
             assert_process_is_gone(pid);
         }
         let line = format!("od-silent: plugin.x.echo failed: {QUITTING}");
         assert!(setup.log().contains(&line), "{}", setup.log());
-        assert_eq!(rejected(run(&plugin, "echo")), QUITTING);
+        assert_eq!(rejected(run(&plugin, "echo")), QUITTING.to_string());
     }
 
     #[test]

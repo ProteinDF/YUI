@@ -8,6 +8,7 @@ use iced::Task;
 use iced::time::Instant;
 
 use super::{Message, Yui};
+use crate::i18n::status::Status;
 use crate::playback::{self, PlaybackAction};
 use crate::status_bar::StatusMessage;
 
@@ -65,10 +66,13 @@ impl Yui {
             Ok(()) => true,
             Err(e) => {
                 self.reset_playback();
-                self.status_message = Some(StatusMessage::error(format!(
-                    "Failed to read frame {}: {e}",
-                    frame + 1
-                )));
+                self.status_message = Some(StatusMessage::error(
+                    Status::FrameReadFailed {
+                        frame: frame + 1,
+                        error: &e,
+                    }
+                    .text(self.lang),
+                ));
                 false
             }
         }
@@ -125,7 +129,7 @@ impl Yui {
             // フレームが 1 つしかない構造では、操作のバーは出ないので、キーボードやコマンドだけがここへ来る
             if action == PlaybackAction::PlayPause {
                 self.status_message = Some(StatusMessage::warning(
-                    "Nothing to play: the structure has fewer than two models".to_string(),
+                    Status::NothingToPlay.text(self.lang),
                 ));
             }
             return Task::none();

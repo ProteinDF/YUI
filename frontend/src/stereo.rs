@@ -7,6 +7,7 @@ use iced::widget::{row, text};
 use iced::{Alignment, Element};
 
 use crate::canvas::dialog_label_width;
+use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, stereo_notice_label, tr};
 use crate::viewport::camera::{TurnAxis, turn_camera};
 use crate::viewport::offscreen::{linear_to_srgb, srgb_to_linear};
@@ -328,37 +329,35 @@ pub fn compose_sbs(
     width: u32,
     height: u32,
     mode: StereoMode,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32), UiError> {
     if mode == StereoMode::Off {
-        return Err("StereoMode::Off cannot be composed as side-by-side.".to_string());
+        return Err(UiError::StereoOff);
     }
     if width == 0 || height == 0 {
-        return Err(format!(
-            "Invalid image size {width} x {height} for stereo composition."
-        ));
+        return Err(UiError::StereoSize { width, height });
     }
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| "Image size overflow.".to_string())?;
+        .ok_or(UiError::ImageSizeOverflow)?;
     if left.len() != expected || right.len() != expected {
-        return Err(format!(
-            "Expected {expected} RGBA bytes for {width}x{height}, got {} and {}.",
-            left.len(),
-            right.len()
-        ));
+        return Err(UiError::RgbaLength {
+            expected,
+            width,
+            height,
+            left: left.len(),
+            right: right.len(),
+        });
     }
 
     let row_bytes = (width as usize) * 4;
     match mode {
         StereoMode::Off => unreachable!(),
         StereoMode::FullSbs => {
-            let out_w = width
-                .checked_mul(2)
-                .ok_or_else(|| "Output width overflow.".to_string())?;
+            let out_w = width.checked_mul(2).ok_or(UiError::OutputWidthOverflow)?;
             let out_cap = expected
                 .checked_mul(2)
-                .ok_or_else(|| "Output buffer size overflow.".to_string())?;
+                .ok_or(UiError::OutputBufferOverflow)?;
             let mut out = Vec::with_capacity(out_cap);
             for y in 0..height as usize {
                 let start = y * row_bytes;
@@ -371,7 +370,7 @@ pub fn compose_sbs(
         StereoMode::HalfSbs => {
             let half_w = width / 2;
             if half_w == 0 {
-                return Err(format!("Width {width} is too small for Half SBS."));
+                return Err(UiError::HalfSbsTooNarrow(width));
             }
             let out_w = half_w * 2;
             let lut: Vec<f32> = (0..=255u8).map(srgb_to_linear).collect();

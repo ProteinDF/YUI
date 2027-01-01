@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::fonts;
+use crate::i18n::error::{SettingsProblem, SettingsWarning, UiError};
 use crate::i18n::{Lang, LanguageSetting};
 use crate::selection::HighlightStyle;
 use crate::ui_style::{self, ThemeKind, UiSettings};
@@ -196,7 +197,43 @@ pub struct UserSettings {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LoadedSettings {
     pub settings: UserSettings,
-    pub warnings: Vec<String>,
+    /// 種類で持ち、表示のときに訳す（言語は、この設定を読んだあとに決まる）
+    pub warnings: Vec<SettingsWarning>,
+}
+
+impl LoadedSettings {
+    /// `source`（設定ファイルの名前）の問題を、警告に足す
+    fn warn(&mut self, source: &str, problem: SettingsProblem) {
+        self.warnings.push(SettingsWarning::File {
+            source: source.to_string(),
+            problem,
+        });
+    }
+}
+
+/// 範囲外の値の警告（値は、書かれていたとおりの表示にする）
+fn out_of_range(
+    key: &str,
+    value: f64,
+    min: impl ToString,
+    max: impl ToString,
+    fallback: impl ToString,
+) -> SettingsProblem {
+    SettingsProblem::OutOfRange {
+        key: key.to_string(),
+        value: value.to_string(),
+        min: min.to_string(),
+        max: max.to_string(),
+        fallback: fallback.to_string(),
+    }
+}
+
+/// 数でない値の警告
+fn must_be_number(key: &str, fallback: impl ToString) -> SettingsProblem {
+    SettingsProblem::MustBeNumber {
+        key: key.to_string(),
+        fallback: fallback.to_string(),
+    }
 }
 
 /// 実際に使うフォント（名前と大きさ）
@@ -260,9 +297,7 @@ pub fn parse_settings(
     let value: serde_yaml::Value = match serde_yaml::from_str(text) {
         Ok(v) => v,
         Err(e) => {
-            loaded.warnings.push(format!(
-                "{source}: invalid YAML ({e}); using default settings"
-            ));
+            loaded.warn(source, SettingsProblem::InvalidYaml(e.to_string()));
             return loaded;
         }
     };
@@ -270,9 +305,7 @@ pub fn parse_settings(
         serde_yaml::Value::Null => return loaded,
         serde_yaml::Value::Mapping(m) => m,
         _ => {
-            loaded.warnings.push(format!(
-                "{source}: expected a mapping of settings; using default settings"
-            ));
+            loaded.warn(source, SettingsProblem::NotMapping);
             return loaded;
         }
     };
@@ -281,26 +314,18 @@ pub fn parse_settings(
         None | Some(serde_yaml::Value::Null) => {}
         Some(serde_yaml::Value::String(name)) => match ThemeKind::parse(name) {
             Some(kind) => loaded.settings.theme = kind,
-            None => loaded.warnings.push(format!(
-                "{source}: theme '{name}' is not 'dark' or 'light'; using dark"
-            )),
+            None => loaded.warn(source, SettingsProblem::ThemeName(name.clone())),
         },
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: theme must be 'dark' or 'light'; using dark"
-        )),
+        Some(_) => loaded.warn(source, SettingsProblem::ThemeType),
     }
 
     match root.get("selection_highlight") {
         None | Some(serde_yaml::Value::Null) => {}
         Some(serde_yaml::Value::String(name)) => match HighlightStyle::parse(name) {
             Some(style) => loaded.settings.highlight = style,
-            None => loaded.warnings.push(format!(
-                "{source}: selection_highlight '{name}' is not 'glow', 'halo' or 'off'; using glow"
-            )),
+            None => loaded.warn(source, SettingsProblem::HighlightName(name.clone())),
         },
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: selection_highlight must be 'glow', 'halo' or 'off'; using glow"
-        )),
+        Some(_) => loaded.warn(source, SettingsProblem::HighlightType),
     }
 
     parse_render_settings(root.get("render"), source, &mut loaded);
@@ -315,9 +340,7 @@ pub fn parse_settings(
         serde_yaml::Value::Null => return loaded,
         serde_yaml::Value::Mapping(m) => m,
         _ => {
-            loaded
-                .warnings
-                .push(format!("{source}: 'editor' must be a mapping; ignored"));
+            loaded.warn(source, SettingsProblem::MustBeMapping("editor"));
             return loaded;
         }
     };
@@ -329,16 +352,21 @@ pub fn parse_settings(
             if family_available(&name) {
                 loaded.settings.editor.font_family = Some(name);
             } else {
-                loaded.warnings.push(format!(
-                    "{source}: font '{name}' was not found; using {}",
-                    fonts::MONO_FONT_NAME
-                ));
+                loaded.warn(
+                    source,
+                    SettingsProblem::FontNotFound {
+                        name,
+                        fallback: fonts::MONO_FONT_NAME,
+                    },
+                );
             }
         }
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: editor.font_family must be a non-empty string; using {}",
-            fonts::MONO_FONT_NAME
-        )),
+        Some(_) => loaded.warn(
+            source,
+            SettingsProblem::FontFamilyType {
+                fallback: fonts::MONO_FONT_NAME,
+            },
+        ),
     }
 
     match editor.get("font_size") {
@@ -347,23 +375,33 @@ pub fn parse_settings(
             Some(size) if (FONT_SIZE_MIN..=FONT_SIZE_MAX).contains(&size) => {
                 loaded.settings.editor.font_size = Some(size as f32);
             }
-            Some(size) => loaded.warnings.push(format!(
-                "{source}: editor.font_size {size} is out of range ({FONT_SIZE_MIN} - {FONT_SIZE_MAX}); using {}",
-                fonts::EDITOR_FONT_SIZE
-            )),
-            None => loaded.warnings.push(format!(
-                "{source}: editor.font_size must be a number; using {}",
-                fonts::EDITOR_FONT_SIZE
-            )),
+            Some(size) => loaded.warn(
+                source,
+                out_of_range(
+                    "editor.font_size",
+                    size,
+                    FONT_SIZE_MIN,
+                    FONT_SIZE_MAX,
+                    fonts::EDITOR_FONT_SIZE,
+                ),
+            ),
+            None => loaded.warn(
+                source,
+                must_be_number("editor.font_size", fonts::EDITOR_FONT_SIZE),
+            ),
         },
     }
 
     match editor.get("scrollbar") {
         None | Some(serde_yaml::Value::Null) => {}
         Some(serde_yaml::Value::Bool(b)) => loaded.settings.editor.scrollbar = Some(*b),
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: editor.scrollbar must be true or false; using true"
-        )),
+        Some(_) => loaded.warn(
+            source,
+            SettingsProblem::MustBeBool {
+                key: "editor.scrollbar",
+                fallback: true,
+            },
+        ),
     }
     loaded
 }
@@ -379,9 +417,7 @@ fn parse_plugins_settings(
         None | Some(serde_yaml::Value::Null) => return,
         Some(serde_yaml::Value::Mapping(m)) => m,
         Some(_) => {
-            loaded
-                .warnings
-                .push(format!("{source}: 'plugins' must be a mapping; ignored"));
+            loaded.warn(source, SettingsProblem::MustBeMapping("plugins"));
             return;
         }
     };
@@ -393,15 +429,11 @@ fn parse_plugins_settings(
                     serde_yaml::Value::String(name) => {
                         loaded.settings.plugins_enabled.push(name.clone())
                     }
-                    _ => loaded.warnings.push(format!(
-                        "{source}: 'plugins.enabled' items must be plugin names; item ignored"
-                    )),
+                    _ => loaded.warn(source, SettingsProblem::PluginNameItem),
                 }
             }
         }
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: 'plugins.enabled' must be a list of plugin names; ignored"
-        )),
+        Some(_) => loaded.warn(source, SettingsProblem::PluginNameList),
     }
     match map.get("python") {
         None | Some(serde_yaml::Value::Null) => {}
@@ -410,9 +442,7 @@ fn parse_plugins_settings(
         }
         // 空の文字列は「指定なし」として扱う
         Some(serde_yaml::Value::String(_)) => {}
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: 'plugins.python' must be a path or a command name; ignored"
-        )),
+        Some(_) => loaded.warn(source, SettingsProblem::PluginPython),
     }
 }
 
@@ -424,9 +454,7 @@ fn parse_ui_settings(ui: Option<&serde_yaml::Value>, source: &str, loaded: &mut 
         None | Some(serde_yaml::Value::Null) => return,
         Some(serde_yaml::Value::Mapping(m)) => m,
         Some(_) => {
-            loaded
-                .warnings
-                .push(format!("{source}: 'ui' must be a mapping; ignored"));
+            loaded.warn(source, SettingsProblem::MustBeMapping("ui"));
             return;
         }
     };
@@ -434,32 +462,28 @@ fn parse_ui_settings(ui: Option<&serde_yaml::Value>, source: &str, loaded: &mut 
         None | Some(serde_yaml::Value::Null) => {}
         Some(serde_yaml::Value::String(name)) => match LanguageSetting::parse(name) {
             Some(language) => loaded.settings.language = language,
-            None => loaded.warnings.push(format!(
-                "{source}: ui.language '{name}' is not 'auto', 'en' or 'ja'; using auto"
-            )),
+            None => loaded.warn(source, SettingsProblem::LanguageName(name.clone())),
         },
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: ui.language must be 'auto', 'en' or 'ja'; using auto"
-        )),
+        Some(_) => loaded.warn(source, SettingsProblem::LanguageType),
     }
     match map.get("tab_style") {
         None | Some(serde_yaml::Value::Null) => {}
         Some(serde_yaml::Value::String(name)) => match ui_style::TabStyle::parse(name) {
             Some(style) => loaded.settings.ui.tab_style = style,
-            None => loaded.warnings.push(format!(
-                "{source}: ui.tab_style '{name}' is not 'underline' or 'filled'; using underline"
-            )),
+            None => loaded.warn(source, SettingsProblem::TabStyleName(name.clone())),
         },
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: ui.tab_style must be 'underline' or 'filled'; using underline"
-        )),
+        Some(_) => loaded.warn(source, SettingsProblem::TabStyleType),
     }
     match map.get("hide_empty_docks") {
         None | Some(serde_yaml::Value::Null) => {}
         Some(serde_yaml::Value::Bool(on)) => loaded.settings.ui.hide_empty_docks = *on,
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: ui.hide_empty_docks must be true or false; using false"
-        )),
+        Some(_) => loaded.warn(
+            source,
+            SettingsProblem::MustBeBool {
+                key: "ui.hide_empty_docks",
+                fallback: false,
+            },
+        ),
     }
     for (key, min, max, default) in [
         (
@@ -486,12 +510,11 @@ fn parse_ui_settings(ui: Option<&serde_yaml::Value>, source: &str, loaded: &mut 
                     };
                     *slot = x as f32;
                 }
-                Some(x) => loaded.warnings.push(format!(
-                    "{source}: ui.{key} {x} is out of range ({min} - {max}); using {default}"
-                )),
-                None => loaded.warnings.push(format!(
-                    "{source}: ui.{key} must be a number; using {default}"
-                )),
+                Some(x) => loaded.warn(
+                    source,
+                    out_of_range(&format!("ui.{key}"), x, min, max, default),
+                ),
+                None => loaded.warn(source, must_be_number(&format!("ui.{key}"), default)),
             },
         }
     }
@@ -500,32 +523,39 @@ fn parse_ui_settings(ui: Option<&serde_yaml::Value>, source: &str, loaded: &mut 
             None | Some(serde_yaml::Value::Null) => continue,
             Some(serde_yaml::Value::Mapping(m)) => m,
             Some(_) => {
-                loaded
-                    .warnings
-                    .push(format!("{source}: ui.{key} must be a mapping; ignored"));
+                loaded.warn(
+                    source,
+                    SettingsProblem::UiColorsMustBeMapping(key.to_string()),
+                );
                 continue;
             }
         };
         let mut list = Vec::new();
         for (name, value) in colors {
             let Some(name) = name.as_str() else {
-                loaded.warnings.push(format!(
-                    "{source}: ui.{key} has a key that is not text; ignored"
-                ));
+                loaded.warn(source, SettingsProblem::ColorKeyNotText(key.to_string()));
                 continue;
             };
             if !ui_style::COLOR_NAMES.contains(&name) {
-                loaded.warnings.push(format!(
-                    "{source}: ui.{key}.{name} is not a color name ({}); ignored",
-                    ui_style::COLOR_NAMES.join(", ")
-                ));
+                loaded.warn(
+                    source,
+                    SettingsProblem::UnknownColorName {
+                        key: key.to_string(),
+                        name: name.to_string(),
+                        names: ui_style::COLOR_NAMES.join(", "),
+                    },
+                );
                 continue;
             }
             match value.as_str().and_then(ui_style::parse_hex_color) {
                 Some(color) => list.push((name.to_string(), color)),
-                None => loaded.warnings.push(format!(
-                    "{source}: ui.{key}.{name} must be a color like \"#5b8def\" or \"#5b8def80\"; ignored"
-                )),
+                None => loaded.warn(
+                    source,
+                    SettingsProblem::ColorValue {
+                        key: key.to_string(),
+                        name: name.to_string(),
+                    },
+                ),
             }
         }
         match key {
@@ -546,9 +576,7 @@ fn parse_terminal_settings(
         None | Some(serde_yaml::Value::Null) => return,
         Some(serde_yaml::Value::Mapping(m)) => m,
         Some(_) => {
-            loaded
-                .warnings
-                .push(format!("{source}: 'terminal' must be a mapping; ignored"));
+            loaded.warn(source, SettingsProblem::MustBeMapping("terminal"));
             return;
         }
     };
@@ -558,14 +586,20 @@ fn parse_terminal_settings(
             Some(size) if (FONT_SIZE_MIN..=FONT_SIZE_MAX).contains(&size) => {
                 loaded.settings.terminal.font_size = Some(size as f32);
             }
-            Some(size) => loaded.warnings.push(format!(
-                "{source}: terminal.font_size {size} is out of range ({FONT_SIZE_MIN} - {FONT_SIZE_MAX}); using {}",
-                fonts::TERMINAL_FONT_SIZE
-            )),
-            None => loaded.warnings.push(format!(
-                "{source}: terminal.font_size must be a number; using {}",
-                fonts::TERMINAL_FONT_SIZE
-            )),
+            Some(size) => loaded.warn(
+                source,
+                out_of_range(
+                    "terminal.font_size",
+                    size,
+                    FONT_SIZE_MIN,
+                    FONT_SIZE_MAX,
+                    fonts::TERMINAL_FONT_SIZE,
+                ),
+            ),
+            None => loaded.warn(
+                source,
+                must_be_number("terminal.font_size", fonts::TERMINAL_FONT_SIZE),
+            ),
         },
     }
 }
@@ -580,9 +614,7 @@ fn parse_render_settings(
         None | Some(serde_yaml::Value::Null) => return,
         Some(serde_yaml::Value::Mapping(m)) => m,
         Some(_) => {
-            loaded
-                .warnings
-                .push(format!("{source}: 'render' must be a mapping; ignored"));
+            loaded.warn(source, SettingsProblem::MustBeMapping("render"));
             return;
         }
     };
@@ -590,12 +622,11 @@ fn parse_render_settings(
         None | Some(serde_yaml::Value::Null) => {}
         Some(v) => match v.as_f64() {
             Some(x) if (min..=max).contains(&x) => *slot = x as f32,
-            Some(x) => loaded.warnings.push(format!(
-                "{source}: render.{key} {x} is out of range ({min} - {max}); using {slot}"
-            )),
-            None => loaded.warnings.push(format!(
-                "{source}: render.{key} must be a number; using {slot}"
-            )),
+            Some(x) => loaded.warn(
+                source,
+                out_of_range(&format!("render.{key}"), x, min, max, *slot),
+            ),
+            None => loaded.warn(source, must_be_number(&format!("render.{key}"), *slot)),
         },
     };
     let mut r = RenderSettings::default();
@@ -643,16 +674,20 @@ fn parse_render_settings(
             if seq.len() == 3 && rgb.len() == 3 && rgb.iter().all(|c| (0.0..=1.0).contains(c)) {
                 r.bond_color = [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
             } else {
-                loaded.warnings.push(format!(
-                    "{source}: render.bond_color must be three numbers between 0 and 1, like [0.7, 0.7, 0.7]; using {:?}",
-                    r.bond_color
-                ));
+                loaded.warn(
+                    source,
+                    SettingsProblem::BondColor {
+                        fallback: format!("{:?}", r.bond_color),
+                    },
+                );
             }
         }
-        Some(_) => loaded.warnings.push(format!(
-            "{source}: render.bond_color must be three numbers between 0 and 1, like [0.7, 0.7, 0.7]; using {:?}",
-            r.bond_color
-        )),
+        Some(_) => loaded.warn(
+            source,
+            SettingsProblem::BondColor {
+                fallback: format!("{:?}", r.bond_color),
+            },
+        ),
     }
     loaded.settings.render = r;
 }
@@ -697,10 +732,10 @@ pub fn load_startup_settings() -> LoadedSettings {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => LoadedSettings::default(),
         Err(e) => LoadedSettings {
             settings: UserSettings::default(),
-            warnings: vec![format!(
-                "Could not read settings file '{}': {e}; using default settings",
-                path.display()
-            )],
+            warnings: vec![SettingsWarning::Unreadable {
+                path: path.display().to_string(),
+                error: e.to_string(),
+            }],
         },
     }
 }
@@ -826,18 +861,18 @@ pub fn set_key_in_text(text: &str, key: &str, value: &str) -> String {
 
 /// 設定の 1 項目（トップレベルの `key`）を、利用者ごとの設定に書き込む（ネイティブ版: 設定ファイル、
 /// ブラウザ版: `localStorage`。なければ雛形から作る）。他の設定とコメントは残す。失敗したときは、画面に出す説明を返す。
-pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
+pub fn save_setting(key: &str, value: &str) -> Result<(), UiError> {
     edit_settings_file(|current| set_key_in_text(current, key, value))
 }
 
 /// 選んだ画面の言語を、利用者ごとの設定の `ui: language:` に書き込む
-pub fn save_language(setting: LanguageSetting) -> Result<(), String> {
+pub fn save_language(setting: LanguageSetting) -> Result<(), UiError> {
     edit_settings_file(|current| set_ui_language_in_text(current, setting.as_str()))
 }
 
 /// `save_language` の、書く先を指定する版（試験で、本物の設定を使わないため）。
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub fn save_language_at(path: &Path, setting: LanguageSetting) -> Result<(), String> {
+pub fn save_language_at(path: &Path, setting: LanguageSetting) -> Result<(), UiError> {
     edit_settings_file_at(path, |current| {
         set_ui_language_in_text(current, setting.as_str())
     })
@@ -1037,21 +1072,21 @@ fn set_language_in_flow_mapping(text: &str, open: usize, value: &str) -> String 
 
 /// 有効にしたプラグインの一覧を、設定ファイルの `plugins: enabled:` に書く（他の設定とコメントは残す）。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_plugins_enabled(names: &[String]) -> Result<(), String> {
-    let path = settings_path().ok_or_else(|| "no settings folder on this system".to_string())?;
+pub fn save_plugins_enabled(names: &[String]) -> Result<(), UiError> {
+    let path = settings_path().ok_or(UiError::NoSettingsFolder)?;
     save_plugins_enabled_at(&path, names)
 }
 
 /// `save_plugins_enabled` の、書く先を指定する版（試験で、本物の設定を使わないため）。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn save_plugins_enabled_at(path: &std::path::Path, names: &[String]) -> Result<(), String> {
+pub fn save_plugins_enabled_at(path: &std::path::Path, names: &[String]) -> Result<(), UiError> {
     edit_settings_file_at(path, |current| set_plugins_enabled_in_text(current, names))
 }
 
 /// 設定ファイルを読み、`edit` で書き換えて書き戻す（ファイルがなければ雛形から作る）。
 #[cfg(not(target_arch = "wasm32"))]
-fn edit_settings_file(edit: impl FnOnce(&str) -> String) -> Result<(), String> {
-    let path = settings_path().ok_or_else(|| "no settings folder on this system".to_string())?;
+fn edit_settings_file(edit: impl FnOnce(&str) -> String) -> Result<(), UiError> {
+    let path = settings_path().ok_or(UiError::NoSettingsFolder)?;
     edit_settings_file_at(&path, edit)
 }
 
@@ -1059,18 +1094,27 @@ fn edit_settings_file(edit: impl FnOnce(&str) -> String) -> Result<(), String> {
 fn edit_settings_file_at(
     path: &std::path::Path,
     edit: impl FnOnce(&str) -> String,
-) -> Result<(), String> {
+) -> Result<(), UiError> {
     let current = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_SETTINGS_TEMPLATE.to_string(),
-        Err(e) => return Err(format!("could not read '{}': {e}", path.display())),
+        Err(e) => {
+            return Err(UiError::SettingsRead {
+                path: path.display().to_string(),
+                error: e.to_string(),
+            });
+        }
     };
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("could not create '{}': {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| UiError::SettingsCreateFolder {
+            path: parent.display().to_string(),
+            error: e.to_string(),
+        })?;
     }
-    std::fs::write(path, edit(&current))
-        .map_err(|e| format!("could not write '{}': {e}", path.display()))
+    std::fs::write(path, edit(&current)).map_err(|e| UiError::SettingsWrite {
+        path: path.display().to_string(),
+        error: e.to_string(),
+    })
 }
 
 /// 設定の文字列の `plugins:` の `enabled:` の一覧だけを書き換える。他の行（コメントなど）は残す。
@@ -1113,10 +1157,10 @@ pub fn set_plugins_enabled_in_text(text: &str, names: &[String]) -> String {
 
 /// `localStorage` の設定を読み、`edit` で書き換えて書き戻す（なければ雛形から作る）。
 #[cfg(target_arch = "wasm32")]
-fn edit_settings_file(edit: impl FnOnce(&str) -> String) -> Result<(), String> {
+fn edit_settings_file(edit: impl FnOnce(&str) -> String) -> Result<(), UiError> {
     let storage = web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
-        .ok_or_else(|| "localStorage is not available".to_string())?;
+        .ok_or(UiError::LocalStorageUnavailable)?;
     let current = storage
         .get_item(STORAGE_KEY)
         .ok()
@@ -1124,21 +1168,21 @@ fn edit_settings_file(edit: impl FnOnce(&str) -> String) -> Result<(), String> {
         .unwrap_or_else(|| DEFAULT_SETTINGS_TEMPLATE.to_string());
     storage
         .set_item(STORAGE_KEY, &edit(&current))
-        .map_err(|_| "could not write to localStorage".to_string())
+        .map_err(|_| UiError::LocalStorageWrite)
 }
 
 /// 選んだテーマを、利用者ごとの設定に書き込む
-pub fn save_theme(kind: ThemeKind) -> Result<(), String> {
+pub fn save_theme(kind: ThemeKind) -> Result<(), UiError> {
     save_setting("theme", kind.as_str())
 }
 
 /// 選んだ選択の強調の方法を、利用者ごとの設定に書き込む
-pub fn save_highlight(style: HighlightStyle) -> Result<(), String> {
+pub fn save_highlight(style: HighlightStyle) -> Result<(), UiError> {
     save_setting("selection_highlight", style.as_str())
 }
 
 /// 起動時の設定の警告（ステータスバーに出す）。設定を記録していなければ空。
-pub fn startup_warnings() -> Vec<String> {
+pub fn startup_warnings() -> Vec<SettingsWarning> {
     STARTUP
         .get()
         .map(|l| l.warnings.clone())
@@ -1157,6 +1201,30 @@ mod tests {
     }
     fn bundled_only(name: &str) -> bool {
         is_bundled_family(name)
+    }
+
+    #[test]
+    fn test_warnings_are_translated_when_shown() {
+        let l = parse_settings("theme: blue\neditor:\n  font_size: 100\n", "s.yaml", &any);
+        let shown = |lang| -> Vec<String> { l.warnings.iter().map(|w| w.text(lang)).collect() };
+        assert_eq!(
+            shown(Lang::En),
+            [
+                "s.yaml: theme 'blue' is not 'dark' or 'light'; using dark",
+                "s.yaml: editor.font_size 100 is out of range (6 - 72); using 14",
+            ]
+        );
+        assert_eq!(
+            shown(Lang::Ja),
+            [
+                "s.yaml: theme 'blue' は 'dark' でも 'light' でもありません。dark を使います",
+                "s.yaml: editor.font_size の 100 は範囲外です (6 - 72)。14 を使います",
+            ]
+        );
+        // YAML の解析のエラーは、本文を訳さずに付ける
+        let l = parse_settings("a: [", "s.yaml", &any);
+        let ja = l.warnings[0].text(Lang::Ja);
+        assert!(ja.starts_with("s.yaml: YAML が正しくありません ("), "{ja}");
     }
 
     #[test]

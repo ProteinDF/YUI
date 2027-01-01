@@ -8,6 +8,8 @@
 // ブラウザ版（wasm）が使う。デスクトップ版でも、テストのために一緒にビルドするので、ふだんは使われない。
 #![cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 
+use crate::i18n::error::UiError;
+
 /// zip に入れるファイル 1 つ
 pub struct ZipEntry {
     pub name: String,
@@ -50,17 +52,16 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 /// `entries` を、順に並べた zip（圧縮なし）にして返す。
-pub fn build_zip(entries: &[ZipEntry]) -> Result<Vec<u8>, String> {
+pub fn build_zip(entries: &[ZipEntry]) -> Result<Vec<u8>, UiError> {
     if entries.len() > u16::MAX as usize {
-        return Err(format!(
-            "A zip holds at most {} files ({} given)",
-            u16::MAX,
-            entries.len()
-        ));
+        return Err(UiError::ZipTooManyFiles {
+            max: u16::MAX,
+            given: entries.len(),
+        });
     }
     let total: u64 = entries.iter().map(|e| e.data.len() as u64).sum();
     if total + 64 * entries.len() as u64 + 1024 >= u32::MAX as u64 {
-        return Err("The files are too large for a zip (4 GiB)".to_string());
+        return Err(UiError::ZipTooLarge);
     }
 
     let mut out: Vec<u8> = Vec::with_capacity(total as usize + 128 * entries.len() + 64);
@@ -68,7 +69,7 @@ pub fn build_zip(entries: &[ZipEntry]) -> Result<Vec<u8>, String> {
     for e in entries {
         let name = e.name.as_bytes();
         if name.len() > u16::MAX as usize {
-            return Err(format!("The file name '{}' is too long", e.name));
+            return Err(UiError::ZipNameTooLong(e.name.clone()));
         }
         let crc = crc32(&e.data);
         let offset = out.len() as u32;

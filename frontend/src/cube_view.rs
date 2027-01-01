@@ -9,6 +9,7 @@ use std::sync::Arc;
 use iced::widget::{Space, button, column, container, row, slider, text};
 use iced::{Alignment, Border, Element, Length, Padding};
 
+use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, dataset_label, orbital_label, tr};
 use crate::ribbon::RibbonVertex;
 use crate::surface_render::SurfaceMeshEntry;
@@ -131,15 +132,16 @@ pub fn run_job(job: CubeJob) -> Result<Arc<CubeIsosurface>, String> {
 }
 
 /// `run_job` を、ネイティブ版ではバックグラウンドのスレッドで行う
-pub async fn run_job_async(job: CubeJob) -> Result<Arc<CubeIsosurface>, String> {
+pub async fn run_job_async(job: CubeJob, lang: Lang) -> Result<Arc<CubeIsosurface>, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         tokio::task::spawn_blocking(move || run_job(job))
             .await
-            .map_err(|e| format!("The CUBE file could not be processed: {e}"))?
+            .map_err(|e| UiError::CubeProcess(e.to_string()).text(lang))?
     }
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = lang;
         run_job(job)
     }
 }
@@ -382,7 +384,7 @@ pub fn view_cube_card<'a, Message: Clone + 'a>(
 }
 
 /// ダイアログで CUBE を選んで読む。キャンセルは `Ok(None)`。
-pub async fn open_cube_dialog() -> Result<Option<CubeOpenResult>, String> {
+pub async fn open_cube_dialog(lang: Lang) -> Result<Option<CubeOpenResult>, String> {
     let Some(handle) = rfd::AsyncFileDialog::new()
         .add_filter("Gaussian CUBE", &["cube", "cub"])
         .pick_file()
@@ -396,22 +398,26 @@ pub async fn open_cube_dialog() -> Result<Option<CubeOpenResult>, String> {
     #[cfg(target_arch = "wasm32")]
     let path = None;
     let bytes = handle.read().await;
-    parse_in_background(bytes)
+    parse_in_background(bytes, lang)
         .await
         .map(|set| Some((name, set, path)))
 }
 
 /// ワークスペースに保存されたパスから CUBE を読む（ネイティブ版）
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn open_cube_path(path: String) -> Result<Option<CubeOpenResult>, String> {
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| format!("The CUBE file '{path}' of the workspace could not be read: {e}"))?;
+pub async fn open_cube_path(path: String, lang: Lang) -> Result<Option<CubeOpenResult>, String> {
+    let bytes = tokio::fs::read(&path).await.map_err(|e| {
+        UiError::CubeWorkspaceRead {
+            path: path.clone(),
+            error: e.to_string(),
+        }
+        .text(lang)
+    })?;
     let name = std::path::Path::new(&path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.clone());
-    parse_in_background(bytes)
+    parse_in_background(bytes, lang)
         .await
         .map(|set| Some((name, set, Some(path))))
 }
@@ -420,17 +426,16 @@ pub async fn open_cube_path(path: String) -> Result<Option<CubeOpenResult>, Stri
 pub type CubeOpenResult = (String, Arc<CubeSet>, Option<String>);
 
 /// バイト列（CUBE のテキスト）を読む。重い読み込みは、ネイティブ版ではバックグラウンドで行う。
-pub async fn parse_in_background(bytes: Vec<u8>) -> Result<Arc<CubeSet>, String> {
+pub async fn parse_in_background(bytes: Vec<u8>, lang: Lang) -> Result<Arc<CubeSet>, String> {
     let work = move || {
-        let text = String::from_utf8(bytes)
-            .map_err(|_| "The CUBE file is not valid UTF-8 text".to_string())?;
+        let text = String::from_utf8(bytes).map_err(|_| UiError::CubeNotUtf8.text(lang))?;
         CubeSet::parse(&text).map(Arc::new)
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
         tokio::task::spawn_blocking(work)
             .await
-            .map_err(|e| format!("The CUBE file could not be processed: {e}"))?
+            .map_err(|e| UiError::CubeProcess(e.to_string()).text(lang))?
     }
     #[cfg(target_arch = "wasm32")]
     {

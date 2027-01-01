@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::i18n::error::{MenuItemField, PluginReason, SettingsWarning};
 #[cfg(test)]
 use crate::plugin_process::child::CommandError;
 use crate::plugin_process::child::{ChildPlugin, CommandOutcome, InitializeError};
@@ -97,43 +98,40 @@ pub fn valid_name(name: &str) -> bool {
 
 /// `plugin.yaml` を検査する。`name` はフォルダーの名前と同じでなければならず、
 /// `api_version`（必要とする API の最低の版）はこのアプリの API の版で満たされなければならない。
-pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
+pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, PluginReason> {
     let value: serde_yaml::Value =
-        serde_yaml::from_str(text).map_err(|e| format!("invalid plugin.yaml ({e})"))?;
-    let map = value
-        .as_mapping()
-        .ok_or_else(|| "plugin.yaml must be a mapping".to_string())?;
+        serde_yaml::from_str(text).map_err(|e| PluginReason::InvalidYaml(e.to_string()))?;
+    let map = value.as_mapping().ok_or(PluginReason::NotMapping)?;
     let string = |key: &str| match map.get(key) {
         Some(serde_yaml::Value::String(s)) => Some(s.clone()),
         _ => None,
     };
 
-    let name = string("name").ok_or_else(|| "plugin.yaml needs a 'name'".to_string())?;
+    let name = string("name").ok_or(PluginReason::NeedsName)?;
     if name != folder {
-        return Err(format!(
-            "plugin.yaml name '{name}' does not match its folder '{folder}'"
-        ));
+        return Err(PluginReason::NameMismatch {
+            name,
+            folder: folder.to_string(),
+        });
     }
-    let version = string("version").ok_or_else(|| "plugin.yaml needs a 'version'".to_string())?;
+    let version = string("version").ok_or(PluginReason::NeedsVersion)?;
     let api_version = parse_api_version(map.get("api_version"))?;
     if !api_version.is_met_by(API_VERSION) {
-        return Err(format!(
-            "api_version {api_version} is not supported (this app supports {API_VERSION})"
-        ));
+        return Err(PluginReason::ApiUnsupported {
+            needed: api_version.to_string(),
+            supported: API_VERSION.to_string(),
+        });
     }
     let mode = match map.get("mode") {
         None => PluginMode::Resident,
         Some(serde_yaml::Value::String(s)) if s == "resident" => PluginMode::Resident,
         Some(serde_yaml::Value::String(s)) if s == "on_demand" => PluginMode::OnDemand,
         Some(serde_yaml::Value::String(s)) if s == "oneshot" => {
-            return Err(
-                "plugin.yaml 'mode: oneshot' was removed; use 'mode: on_demand' (a new process for each call, with the same protocol as resident)"
-                    .into(),
-            );
+            return Err(PluginReason::OneshotRemoved);
         }
-        Some(_) => return Err("plugin.yaml 'mode' must be 'resident' or 'on_demand'".into()),
+        Some(_) => return Err(PluginReason::BadMode),
     };
-    let command_error = || "plugin.yaml 'command' must be a non-empty list of strings".to_string();
+    let command_error = || PluginReason::BadCommand;
     let command = match map.get("command") {
         None => Vec::new(),
         Some(serde_yaml::Value::Sequence(items)) => {
@@ -152,9 +150,7 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
         .iter()
         .find(|mark| command.iter().any(|arg| arg.contains(**mark)))
     {
-        return Err(format!(
-            "plugin.yaml 'command' contains {mark}, but passing files was removed; use 'mode: on_demand' and speak the plugin protocol over the standard input and output"
-        ));
+        return Err(PluginReason::RemovedPlaceholder(mark));
     }
     let commands = match map.get("commands") {
         None => Vec::new(),
@@ -162,8 +158,8 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
             .iter()
             .map(|item| item.as_str().map(str::to_string))
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| "plugin.yaml 'commands' must be a list of command ids".to_string())?,
-        Some(_) => return Err("plugin.yaml 'commands' must be a list of command ids".into()),
+            .ok_or(PluginReason::BadCommands)?,
+        Some(_) => return Err(PluginReason::BadCommands),
     };
     let menu_items = match map.get("menu_items") {
         None => Vec::new(),
@@ -172,13 +168,10 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
             .enumerate()
             .map(|(i, item)| declared_item(i, item))
             .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => return Err("plugin.yaml 'menu_items' must be a list".into()),
+        Some(_) => return Err(PluginReason::MenuItemsNotList),
     };
     if mode == PluginMode::Resident && (!commands.is_empty() || !menu_items.is_empty()) {
-        return Err(
-            "plugin.yaml 'menu_items' and 'commands' are only for mode: on_demand (a resident plugin declares them in its answer to initialize)"
-                .into(),
-        );
+        return Err(PluginReason::OnlyOnDemand);
     }
     Ok(Manifest {
         name,
@@ -195,45 +188,45 @@ pub fn parse_manifest(text: &str, folder: &str) -> Result<Manifest, String> {
 
 /// `api_version` を読む。`1`（`1.0` の意味）か、引用符つきの `"1.2"`。引用符のない `1.10` は、YAML では数の `1.1` に
 /// なって版が変わるので、小数は受けない。
-fn parse_api_version(value: Option<&serde_yaml::Value>) -> Result<ApiVersion, String> {
-    let needs =
-        || "plugin.yaml needs an 'api_version' (major.minor, for example 1 or \"1.2\")".to_string();
-    match value.ok_or_else(needs)? {
+fn parse_api_version(value: Option<&serde_yaml::Value>) -> Result<ApiVersion, PluginReason> {
+    let parse = |text: &str| {
+        ApiVersion::parse(text).map_err(|_| PluginReason::NotApiVersion(text.to_string()))
+    };
+    match value.ok_or(PluginReason::NeedsApiVersion)? {
         serde_yaml::Value::Number(n) => {
             if n.is_f64() {
-                return Err(
-                    "plugin.yaml 'api_version' must be in quotes when it has a minor number (for example \"1.10\"), because YAML reads 1.10 as the number 1.1"
-                        .into(),
-                );
+                return Err(PluginReason::ApiVersionNotQuoted);
             }
-            ApiVersion::parse(&n.to_string())
+            parse(&n.to_string())
         }
-        serde_yaml::Value::String(text) => ApiVersion::parse(text),
-        _ => Err(needs()),
+        serde_yaml::Value::String(text) => parse(text),
+        _ => Err(PluginReason::NeedsApiVersion),
     }
-    .map_err(|reason| format!("plugin.yaml 'api_version' is wrong: {reason}"))
+    .map_err(|reason| PluginReason::ApiVersionWrong(Box::new(reason)))
 }
 
 /// `menu_items` の 1 項目を読む（`location`、`order`、`label`、`command` が要り、`args` は省ける）
-fn declared_item(index: usize, item: &serde_yaml::Value) -> Result<DeclaredItem, String> {
-    let at = |what: &str| format!("plugin.yaml menu_items[{index}] needs {what}");
+fn declared_item(index: usize, item: &serde_yaml::Value) -> Result<DeclaredItem, PluginReason> {
+    let at = |field: MenuItemField| PluginReason::MenuItemNeeds { index, field };
     let map = item
         .as_mapping()
-        .ok_or_else(|| format!("plugin.yaml menu_items[{index}] must be a mapping"))?;
+        .ok_or(PluginReason::MenuItemNotMapping(index))?;
     let string = |key: &str| map.get(key).and_then(|v| v.as_str()).map(str::to_string);
     let args = match map.get("args") {
         None | Some(serde_yaml::Value::Null) => serde_json::json!({}),
-        Some(value) => serde_json::to_value(value)
-            .map_err(|e| format!("plugin.yaml menu_items[{index}] 'args' cannot be used ({e})"))?,
+        Some(value) => serde_json::to_value(value).map_err(|e| PluginReason::MenuItemArgs {
+            index,
+            error: e.to_string(),
+        })?,
     };
     Ok(DeclaredItem {
-        location: string("location").ok_or_else(|| at("a 'location'"))?,
+        location: string("location").ok_or_else(|| at(MenuItemField::Location))?,
         order: map
             .get("order")
             .and_then(|v| v.as_i64())
-            .ok_or_else(|| at("an integer 'order'"))?,
-        label: string("label").ok_or_else(|| at("a 'label'"))?,
-        command: string("command").ok_or_else(|| at("a 'command'"))?,
+            .ok_or_else(|| at(MenuItemField::Order))?,
+        label: string("label").ok_or_else(|| at(MenuItemField::Label))?,
+        command: string("command").ok_or_else(|| at(MenuItemField::Command))?,
         args,
     })
 }
@@ -241,7 +234,7 @@ fn declared_item(index: usize, item: &serde_yaml::Value) -> Result<DeclaredItem,
 /// 設定に書かれている、有効にしたプラグインの名前（一覧の表示と切り替えに使う）
 static CONFIGURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 起動のときの読み込みの結果（名前 → 成功なら `Ok`、失敗なら理由）
-static STARTUP: Mutex<BTreeMap<String, Result<(), String>>> = Mutex::new(BTreeMap::new());
+static STARTUP: Mutex<BTreeMap<String, Result<(), PluginReason>>> = Mutex::new(BTreeMap::new());
 
 /// 設定に書かれている、有効にしたプラグインの名前
 pub fn configured() -> Vec<String> {
@@ -256,30 +249,30 @@ pub fn set_configured(names: &[String]) {
 }
 
 /// 起動のときの読み込みの結果。読み込みを試していなければ `None`。
-pub fn startup_result(name: &str) -> Option<Result<(), String>> {
+pub fn startup_result(name: &str) -> Option<Result<(), PluginReason>> {
     STARTUP.lock().ok()?.get(name).cloned()
 }
 
-fn record_startup(name: &str, result: Result<(), String>) {
+fn record_startup(name: &str, result: Result<(), PluginReason>) {
     if let Ok(mut startup) = STARTUP.lock() {
         startup.insert(name.to_string(), result);
     }
 }
 
 /// 起動時に呼ぶ。読み込めなかったものの理由（警告）を返す。`python` は、設定の `plugins.python`。
-pub fn start(enabled: &[String], python: Option<&str>) -> Vec<String> {
+pub fn start(enabled: &[String], python: Option<&str>) -> Vec<SettingsWarning> {
     set_configured(enabled);
     if enabled.is_empty() {
         return Vec::new();
     }
     match plugins_dir() {
         Some(dir) => load_all(&dir, enabled, python),
-        None => vec!["plugins: no configuration folder; no plugin is loaded".into()],
+        None => vec![SettingsWarning::NoPluginFolder],
     }
 }
 
-/// `enabled` に並んだプラグインを、`dir` から読む。結果は `plugin.log` にも書く。
-pub fn load_all(dir: &Path, enabled: &[String], python: Option<&str>) -> Vec<String> {
+/// `enabled` に並んだプラグインを、`dir` から読む。結果は `plugin.log` にも（英語で）書く。
+pub fn load_all(dir: &Path, enabled: &[String], python: Option<&str>) -> Vec<SettingsWarning> {
     let log = dir.join(LOG_FILE);
     let _ = fs::create_dir_all(dir);
     let mut warnings = Vec::new();
@@ -296,7 +289,10 @@ pub fn load_all(dir: &Path, enabled: &[String], python: Option<&str>) -> Vec<Str
             }
             Err(reason) => {
                 append_log(&log, &format!("{name}: failed: {reason}"));
-                warnings.push(format!("plugin {name}: {reason}"));
+                warnings.push(SettingsWarning::Plugin {
+                    name: name.clone(),
+                    reason: reason.clone(),
+                });
                 record_startup(name, Err(reason));
             }
         }
@@ -309,13 +305,13 @@ fn load_one(
     name: &str,
     python: Option<&str>,
     log: &Path,
-) -> Result<(String, crate::plugin_menu::Contribution), String> {
+) -> Result<(String, crate::plugin_menu::Contribution), PluginReason> {
     if !valid_name(name) {
-        return Err("invalid plugin name".into());
+        return Err(PluginReason::InvalidName);
     }
     let folder = dir.join(name);
     let text = fs::read_to_string(folder.join("plugin.yaml"))
-        .map_err(|e| format!("cannot read plugin.yaml ({e})"))?;
+        .map_err(|e| PluginReason::CannotReadYaml(e.to_string()))?;
     let manifest = parse_manifest(&text, name)?;
     let on_demand = manifest.mode == PluginMode::OnDemand;
     let version = manifest.version.clone();
@@ -345,11 +341,11 @@ impl Launch {
         manifest: Manifest,
         python: Option<&str>,
         log: &Path,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PluginReason> {
         let uses_runner = manifest.command.is_empty();
         let argv = if uses_runner {
             if !folder.join("__init__.py").is_file() {
-                return Err("the plugin has no 'command' and no __init__.py".into());
+                return Err(PluginReason::NoEntryPoint);
             }
             let python = python.unwrap_or(python::default_python());
             python::command_for(python, &folder, &manifest.name, &manifest.version)
@@ -366,12 +362,12 @@ impl Launch {
     }
 
     /// 新しいプロセスを起動する
-    pub(crate) fn spawn(&self) -> Result<ChildPlugin, String> {
+    pub(crate) fn spawn(&self) -> Result<ChildPlugin, PluginReason> {
         let name = &self.manifest.name;
         let api = Arc::new(crate::plugin_api::PluginApi::new(name));
         ChildPlugin::spawn(name, &self.argv, &self.folder, &self.log, api).map_err(|e| {
             if self.uses_runner {
-                format!("{e}; set 'plugins.python' in settings.yaml to the Python to use")
+                PluginReason::SetPythonHint(Box::new(e))
             } else {
                 e
             }
@@ -380,7 +376,10 @@ impl Launch {
 
     /// `initialize` を送り、答えの名前と、必要な API の版を検査する。プロセスが先に終わったときは、
     /// 標準エラーの最後の行を理由にする。
-    pub(crate) fn initialize(&self, plugin: &ChildPlugin) -> Result<InitializeResult, String> {
+    pub(crate) fn initialize(
+        &self,
+        plugin: &ChildPlugin,
+    ) -> Result<InitializeResult, PluginReason> {
         let name = &self.manifest.name;
         let params = InitializeParams {
             protocol_version: protocol::PROTOCOL_VERSION,
@@ -395,38 +394,35 @@ impl Launch {
             plugin: PluginInfo { name: name.clone() },
         };
         let result = plugin.initialize(&params, LOAD_WAIT).map_err(|e| match e {
-            InitializeError::Timeout => format!(
-                "did not answer initialize within {} seconds",
-                LOAD_WAIT.as_secs()
-            ),
+            InitializeError::Timeout => PluginReason::InitTimeout(LOAD_WAIT.as_secs()),
             InitializeError::Exited => exit_reason(plugin),
             InitializeError::Failed(reason) => reason,
         })?;
         if result.name != *name {
-            return Err(format!(
-                "the plugin says its name is '{}', not '{name}'",
-                result.name
-            ));
+            return Err(PluginReason::NameClaim {
+                claimed: result.name,
+                name: name.clone(),
+            });
         }
         if !result.api_version.is_met_by(API_VERSION) {
-            return Err(format!(
-                "the plugin needs API {}, but this app has {API_VERSION}",
-                result.api_version
-            ));
+            return Err(PluginReason::NeedsApi {
+                needed: result.api_version.to_string(),
+                has: API_VERSION.to_string(),
+            });
         }
         Ok(result)
     }
 
     /// 通知 `initialized` を送る（答えの検査のあと）
-    pub(crate) fn confirm(&self, plugin: &ChildPlugin) -> Result<(), String> {
+    pub(crate) fn confirm(&self, plugin: &ChildPlugin) -> Result<(), PluginReason> {
         plugin
             .notify("initialized", serde_json::json!({}))
-            .map_err(|e| format!("cannot send initialized ({e})"))
+            .map_err(|e| PluginReason::CannotSendInitialized(Box::new(e)))
     }
 }
 
 /// `resident` のプラグインを起動する。初期化に失敗したら、`plugin` は捨てられ、プロセスは止まる。
-fn load_resident(launch: &Launch) -> Result<crate::plugin_menu::Contribution, String> {
+fn load_resident(launch: &Launch) -> Result<crate::plugin_menu::Contribution, PluginReason> {
     let plugin = launch.spawn()?;
     let capabilities = launch.initialize(&plugin)?.capabilities;
     let contribution = crate::plugin_menu::contribution_from_register(
@@ -443,7 +439,7 @@ fn load_resident(launch: &Launch) -> Result<crate::plugin_menu::Contribution, St
 
 /// `on_demand` のプラグインを読む。プロセスは起動しない（呼び出しごとに起動する）。コマンドとメニュー項目は
 /// `plugin.yaml` から取り、`resident` と同じ検査を通す。
-fn load_on_demand(launch: Launch) -> Result<crate::plugin_menu::Contribution, String> {
+fn load_on_demand(launch: Launch) -> Result<crate::plugin_menu::Contribution, PluginReason> {
     let manifest = &launch.manifest;
     // コマンドは、メニュー項目のコマンドと `commands` を合わせたもの（重ねない）
     let mut commands: Vec<String> = Vec::new();
@@ -458,10 +454,7 @@ fn load_on_demand(launch: Launch) -> Result<crate::plugin_menu::Contribution, St
         }
     }
     if commands.is_empty() {
-        return Err(
-            "an on_demand plugin declares no command (use 'menu_items' or 'commands' in plugin.yaml)"
-                .into(),
-        );
+        return Err(PluginReason::NoDeclaredCommand);
     }
     let items = manifest
         .menu_items
@@ -491,14 +484,16 @@ pub fn is_on_demand(name: &str) -> bool {
 }
 
 /// `initialize` の答えの前にプロセスが終わったときの理由。ランナーは、失敗を `register failed: ...` の行で知らせる。
-fn exit_reason(plugin: &ChildPlugin) -> String {
+fn exit_reason(plugin: &ChildPlugin) -> PluginReason {
     let tail = plugin.stderr_tail(Duration::from_millis(500));
     match tail.last() {
         Some(line) => match line.strip_prefix("register failed: ") {
-            Some(reason) => reason.to_string(),
-            None => format!("the plugin process ended before it initialized ({line})"),
+            Some(reason) => PluginReason::External(reason.to_string()),
+            None => PluginReason::ExitedBeforeInit {
+                line: Some(line.clone()),
+            },
         },
-        None => "the plugin process ended before it initialized".into(),
+        None => PluginReason::ExitedBeforeInit { line: None },
     }
 }
 
@@ -509,13 +504,13 @@ pub fn invoke(
     plugin: &str,
     id: &str,
     payload: &serde_json::Value,
-) -> Result<Receiver<CommandOutcome>, String> {
+) -> Result<Receiver<CommandOutcome>, PluginReason> {
     let null = serde_json::Value::Null;
     let target = payload.get("target").unwrap_or(&null);
     let args = payload.get("args").unwrap_or(&null);
     let running = RUNNING
         .lock()
-        .map_err(|_| "the plugin list is unusable".to_string())?
+        .map_err(|_| PluginReason::ListUnusable)?
         .get(plugin)
         .cloned();
     if let Some(child) = running {
@@ -523,12 +518,12 @@ pub fn invoke(
     }
     let on_demand = ON_DEMAND
         .lock()
-        .map_err(|_| "the plugin list is unusable".to_string())?
+        .map_err(|_| PluginReason::ListUnusable)?
         .get(plugin)
         .cloned();
     match on_demand {
         Some(plugin) => Ok(plugin.call(id, target.clone(), args.clone())),
-        None => Err(format!("plugin {plugin} is not running")),
+        None => Err(PluginReason::NotRunning(plugin.to_string())),
     }
 }
 
@@ -953,7 +948,7 @@ mod tests {
         );
         assert_eq!(
             outcome,
-            Err(CommandError::Rejected("ValueError: bad".to_string()))
+            Err(CommandError::Rejected("ValueError: bad".into()))
         );
         stop_plugin("cmd");
         remove_scratch(&dir);
@@ -1328,7 +1323,7 @@ mod tests {
         let failed = invoke("od-one", "plugin.od-one.fail", &serde_json::json!({}));
         assert_eq!(
             wait_for(failed.expect("an on_demand plugin")),
-            Err(CommandError::Rejected("boom".to_string()))
+            Err(CommandError::Rejected("boom".into()))
         );
         remove_scratch(&dir);
     }
@@ -1419,7 +1414,7 @@ mod tests {
             let boom = invoke(name, &format!("plugin.{name}.boom"), &serde_json::json!({}));
             assert_eq!(
                 wait_for(boom.expect("usable")),
-                Err(CommandError::Rejected("ValueError: bad".to_string()))
+                Err(CommandError::Rejected("ValueError: bad".into()))
             );
             let log = log_text(&dir);
             assert!(log.contains(&format!("{name}: said hi at 7")), "{log}");

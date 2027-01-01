@@ -8,6 +8,7 @@ use iced::time::Instant;
 
 use super::Yui;
 use crate::camera_anim::{self, CameraAction, CameraAnimation};
+use crate::i18n::status::Status;
 use crate::status_bar::StatusMessage;
 use crate::viewport::ViewportId;
 
@@ -103,31 +104,36 @@ impl Yui {
     /// ので、始める前に断る（書き出しでは使える）。
     pub(super) fn handle_play_motion_opened(
         &mut self,
-        result: Result<Option<(String, String)>, String>,
+        result: Result<Option<(String, String)>, crate::i18n::error::UiError>,
     ) {
         let (name, text) = match result {
             Ok(Some(v)) => v,
             Ok(None) => return,
             Err(e) => {
-                self.status_message =
-                    Some(StatusMessage::error(format!("Play Motion failed: {e}")));
+                self.status_message = Some(StatusMessage::error(
+                    Status::PlayMotionFailed {
+                        error: &e.text(self.lang),
+                    }
+                    .text(self.lang),
+                ));
                 return;
             }
         };
         let motion = match crate::motion::parse_motion(&text) {
             Ok(m) => m,
             Err(e) => {
-                self.status_message = Some(StatusMessage::error(format!(
-                    "Play Motion failed: {name}: {e}"
-                )));
+                self.status_message = Some(StatusMessage::error(
+                    Status::PlayMotionFailed {
+                        error: &format!("{name}: {}", e.text(self.lang)),
+                    }
+                    .text(self.lang),
+                ));
                 return;
             }
         };
         if motion.uses_frames() || motion.uses_set() {
             self.status_message = Some(StatusMessage::error(
-                "Play Motion failed: show_frame and set steps cannot be played on the screen yet \
-                 (they work in Export Animation)."
-                    .to_string(),
+                Status::PlayMotionUnsupportedSteps.text(self.lang),
             ));
             return;
         }
@@ -138,24 +144,32 @@ impl Yui {
             id,
             CameraAnimation::motion(base, std::sync::Arc::new(motion)),
         );
-        self.status_message = Some(StatusMessage::info(format!(
-            "Playing {name} ({seconds:.1} s)"
-        )));
+        self.status_message = Some(StatusMessage::info(
+            Status::PlayingMotion {
+                file: &name,
+                seconds,
+            }
+            .text(self.lang),
+        ));
     }
 
     /// 選ばれている原子に合わせる。合わせる視点は分子図が（縦横比を使って）求め、結果が届いたら、滑らかに動く。
     fn zoom_to_selection(&mut self) {
         if self.selection.is_empty() {
-            self.status_message = Some(StatusMessage::warning("Nothing is selected".to_string()));
+            self.status_message = Some(StatusMessage::warning(
+                Status::NothingSelected.text(self.lang),
+            ));
             return;
         }
         self.request_camera_fit();
         self.fit_selection = true;
         self.animate_fit = self.fit_pending.clone();
-        self.status_message = Some(StatusMessage::info(format!(
-            "Zooming to {} selected atom(s)",
-            self.selection.len()
-        )));
+        self.status_message = Some(StatusMessage::info(
+            Status::ZoomingToSelection {
+                atoms: self.selection.len(),
+            }
+            .text(self.lang),
+        ));
     }
 
     /// Reset Camera: 構造に合わせて、滑らかに動く
@@ -362,7 +376,7 @@ mod tests {
         }
         // 選ぶのを取り消しても、読めなかったときも、何も始まらない
         let _ = app.update(Message::PlayMotionOpened(Ok(None)));
-        let _ = app.update(Message::PlayMotionOpened(Err("not UTF-8".to_string())));
+        let _ = app.update(Message::PlayMotionOpened(Err("not UTF-8".into())));
         assert!(app.camera_anims.is_empty());
         assert!(status(&app).contains("not UTF-8"));
     }

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use iced::Task;
 
+use crate::i18n::status::Status;
 use crate::pane_view::{
     self, active_document, add_document_tab, attach_documents, close_document_tab,
 };
@@ -38,11 +39,15 @@ impl Yui {
     ) {
         let (id, created) = self.documents.open(file_name.clone(), path, text);
         add_document_tab(&mut self.pane_views, id, true);
-        self.status_message = Some(StatusMessage::info(if created {
-            format!("Opened '{file_name}'")
-        } else {
-            format!("'{file_name}' is already open")
-        }));
+        let file = file_name.as_str();
+        self.status_message = Some(StatusMessage::info(
+            if created {
+                Status::OpenedText { file }
+            } else {
+                Status::TextAlreadyOpen { file }
+            }
+            .text(self.lang),
+        ));
     }
 
     /// File → New Text File
@@ -50,7 +55,12 @@ impl Yui {
         let id = self.documents.new_untitled();
         add_document_tab(&mut self.pane_views, id, true);
         if let Some(doc) = self.documents.get(id) {
-            self.status_message = Some(StatusMessage::info(format!("Created '{}'", doc.file_name)));
+            self.status_message = Some(StatusMessage::info(
+                Status::CreatedText {
+                    file: &doc.file_name,
+                }
+                .text(self.lang),
+            ));
         }
     }
 
@@ -61,14 +71,14 @@ impl Yui {
             Some(path) => self.open_settings_at(path),
             None => {
                 self.status_message = Some(StatusMessage::error(
-                    "Could not find the settings folder of this OS.".to_string(),
+                    Status::NoSettingsFolder.text(self.lang),
                 ));
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
             self.status_message = Some(StatusMessage::warning(
-                "The settings file is not available in the browser.".to_string(),
+                Status::SettingsUnavailableInBrowser.text(self.lang),
             ));
         }
     }
@@ -82,15 +92,18 @@ impl Yui {
             Ok(text) => {
                 let name = crate::user_settings::SETTINGS_FILE_NAME.to_string();
                 self.open_text_document(name.clone(), Some(path), &text);
-                self.status_message = Some(StatusMessage::info(format!(
-                    "Opened '{name}'. Settings are read at startup: restart YUI after saving."
-                )));
+                self.status_message = Some(StatusMessage::info(
+                    Status::OpenedSettings { file: &name }.text(self.lang),
+                ));
             }
             Err(e) => {
-                self.status_message = Some(StatusMessage::error(format!(
-                    "Could not open the settings file '{}': {e}",
-                    path.display()
-                )));
+                self.status_message = Some(StatusMessage::error(
+                    Status::SettingsOpenFailed {
+                        path: &path.display().to_string(),
+                        error: &e.to_string(),
+                    }
+                    .text(self.lang),
+                ));
             }
         }
     }
@@ -103,7 +116,11 @@ impl Yui {
         match result {
             Ok(Some((name, path, text))) => self.open_text_document(name, path, &text),
             Ok(None) => {} // キャンセル
-            Err(e) => self.status_message = Some(StatusMessage::error(format!("Error: {e}"))),
+            Err(e) => {
+                self.status_message = Some(StatusMessage::error(
+                    Status::TextOpenFailed { error: &e }.text(self.lang),
+                ));
+            }
         }
     }
 
@@ -129,7 +146,9 @@ impl Yui {
                 match result {
                     Ok((name, path)) => {
                         self.documents.mark_saved(id, name.clone(), path);
-                        self.status_message = Some(StatusMessage::info(format!("Saved '{name}'")));
+                        self.status_message = Some(StatusMessage::info(
+                            Status::SavedText { file: &name }.text(self.lang),
+                        ));
                         if close_after {
                             self.close_after_save = None;
                             self.close_document(id);
@@ -147,10 +166,21 @@ impl Yui {
                             self.quit_save_queue = None;
                         }
                         if e != SAVE_CANCELED {
-                            self.status_message = Some(StatusMessage::error(format!("Error: {e}")));
+                            let file = self
+                                .documents
+                                .get(id)
+                                .map(|d| d.file_name.clone())
+                                .unwrap_or_default();
+                            self.status_message = Some(StatusMessage::error(
+                                Status::TextSaveFailed {
+                                    file: &file,
+                                    error: &e,
+                                }
+                                .text(self.lang),
+                            ));
                         } else if quitting {
                             self.status_message = Some(StatusMessage::warning(
-                                "Quit canceled: a file was not saved.".to_string(),
+                                Status::QuitCancelledNotSaved.text(self.lang),
                             ));
                         }
                     }
@@ -176,9 +206,9 @@ impl Yui {
         let text = doc.content.text();
         let done = move |r| Message::Editor(EditorMessage::SaveCompleted(id, r));
         if save_as {
-            Task::perform(save_file_as(name, text), done)
+            Task::perform(save_file_as(name, text, self.lang), done)
         } else {
-            Task::perform(save_file(doc.path.clone(), name, text), done)
+            Task::perform(save_file(doc.path.clone(), name, text, self.lang), done)
         }
     }
 

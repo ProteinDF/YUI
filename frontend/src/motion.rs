@@ -4,6 +4,7 @@
 //! 手順は上から順に実行する。手順の中は等速で動き、手順どうしのつなぎ目で動きが途切れないよう、
 //! 次の手順は、前の手順が終わったカメラから始まる。
 
+use crate::i18n::error::{AxisProblem, MotionError, StepProblem};
 use crate::viewport::camera::{TurnAxis, turn_camera, zoom_camera};
 use serde::Deserialize;
 use yui_core::representation::{Representation, RepresentationKind};
@@ -197,33 +198,33 @@ impl Motion {
 
 /// YAML の文字列から動きを読み、全体を検査する。
 /// 1 か所でも誤りがあれば `Err` を返す（途中で止まらないよう、動きを作る前に検査する）。
-pub fn parse_motion(text: &str) -> Result<Motion, String> {
+pub fn parse_motion(text: &str) -> Result<Motion, MotionError> {
     let motion: Motion =
-        serde_yaml::from_str(text).map_err(|e| format!("not a motion file: {e}"))?;
+        serde_yaml::from_str(text).map_err(|e| MotionError::NotMotionFile(e.to_string()))?;
     validate(&motion)?;
     Ok(motion)
 }
 
-fn validate(motion: &Motion) -> Result<(), String> {
+fn validate(motion: &Motion) -> Result<(), MotionError> {
     if motion.schema != SCHEMA {
-        return Err(format!(
-            "unknown schema {:?}, expected {SCHEMA:?}",
-            motion.schema
-        ));
+        return Err(MotionError::UnknownSchema {
+            got: motion.schema.clone(),
+            expected: SCHEMA,
+        });
     }
     if !FPS_RANGE.contains(&motion.fps) {
-        return Err(format!(
-            "fps must be {}..={}, got {}",
-            FPS_RANGE.start(),
-            FPS_RANGE.end(),
-            motion.fps
-        ));
+        return Err(MotionError::Fps {
+            min: *FPS_RANGE.start(),
+            max: *FPS_RANGE.end(),
+            got: motion.fps,
+        });
     }
     if motion.steps.is_empty() {
-        return Err("the motion has no steps".to_string());
+        return Err(MotionError::NoSteps);
     }
     for (i, step) in motion.steps.iter().enumerate() {
         let n = i + 1;
+        let fail = |problem: StepProblem| Err(MotionError::Step { n, problem });
         let seconds = step.seconds();
         // `set` の秒数は省略できる（省略は 0 秒）。書いたときは、ほかの手順と同じく正の数
         let seconds_ok = match step {
@@ -231,23 +232,26 @@ fn validate(motion: &Motion) -> Result<(), String> {
             _ => seconds.is_finite() && seconds > 0.0,
         };
         if !seconds_ok {
-            return Err(format!("step {n}: seconds must be a positive number"));
+            return fail(StepProblem::Seconds);
         }
         match step {
             Step::Turn { axis, angle, .. } => {
                 if !angle.is_finite() {
-                    return Err(format!("step {n}: angle must be a number"));
+                    return fail(StepProblem::Angle);
                 }
-                axis_to_turn(axis).map_err(|e| format!("step {n}: {e}"))?;
+                axis_to_turn(axis).map_err(|e| MotionError::Step {
+                    n,
+                    problem: StepProblem::Axis(e),
+                })?;
             }
             Step::Zoom { factor, .. } => {
                 if !(factor.is_finite() && *factor > 0.0) {
-                    return Err(format!("step {n}: factor must be a positive number"));
+                    return fail(StepProblem::Factor);
                 }
             }
             Step::ShowFrame { from, to, .. } => {
                 if *from == 0 || *to == 0 {
-                    return Err(format!("step {n}: frame numbers start at 1"));
+                    return fail(StepProblem::FrameNumbers);
                 }
             }
             Step::Set {
@@ -257,15 +261,15 @@ fn validate(motion: &Motion) -> Result<(), String> {
                 ..
             } => {
                 if id.is_empty() {
-                    return Err(format!("step {n}: id must not be empty"));
+                    return fail(StepProblem::EmptyId);
                 }
                 if visible.is_none() && opacity.is_none() {
-                    return Err(format!("step {n}: set needs visible or opacity"));
+                    return fail(StepProblem::NothingToSet);
                 }
                 if let Some(o) = opacity
                     && !(o.is_finite() && (0.0..=1.0).contains(o))
                 {
-                    return Err(format!("step {n}: opacity must be between 0 and 1"));
+                    return fail(StepProblem::OpacityRange);
                 }
             }
             Step::Wait(_) => {}
@@ -273,28 +277,29 @@ fn validate(motion: &Motion) -> Result<(), String> {
     }
     let total = motion.total_seconds();
     if total > MAX_TOTAL_SECONDS {
-        return Err(format!(
-            "the motion is {total} s long; the limit is {MAX_TOTAL_SECONDS} s"
-        ));
+        return Err(MotionError::TooLong {
+            total: total.to_string(),
+            limit: MAX_TOTAL_SECONDS.to_string(),
+        });
     }
     Ok(())
 }
 
 /// 軸の指定を `TurnAxis` にする。名前が `x` / `y` / `z` でないとき、ベクトルが 0 や無限大のときはエラー。
-fn axis_to_turn(axis: &AxisSpec) -> Result<TurnAxis, String> {
+fn axis_to_turn(axis: &AxisSpec) -> Result<TurnAxis, AxisProblem> {
     match axis {
         AxisSpec::Name(name) => match name.as_str() {
             "x" => Ok(TurnAxis::ScreenX),
             "y" => Ok(TurnAxis::ScreenY),
             "z" => Ok(TurnAxis::ScreenZ),
-            other => Err(format!("axis must be x, y, z or [x, y, z], got {other:?}")),
+            other => Err(AxisProblem::Name(other.to_string())),
         },
         AxisSpec::Vector(v) => {
             let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
             if v.iter().all(|x| x.is_finite()) && len2 > 0.0 && len2.is_finite() {
                 Ok(TurnAxis::World(*v))
             } else {
-                Err("axis vector must be finite and not zero".to_string())
+                Err(AxisProblem::Vector)
             }
         }
     }
@@ -380,7 +385,7 @@ fn uses_opacity(kind: RepresentationKind) -> bool {
 
 /// `set` が指す表現がワークスペースにあるか、不透明度の効かない種類に `opacity` を指していないかを
 /// 確かめる。動きのファイルだけでは分からないので、書き出しを始める前に、ワークスペースの表現で調べる。
-pub fn check_sets(motion: &Motion, reps: &[Representation]) -> Result<(), String> {
+pub fn check_sets(motion: &Motion, reps: &[Representation]) -> Result<(), MotionError> {
     for (i, step) in motion.steps.iter().enumerate() {
         let Step::Set { id, opacity, .. } = step else {
             continue;
@@ -388,12 +393,16 @@ pub fn check_sets(motion: &Motion, reps: &[Representation]) -> Result<(), String
         let n = i + 1;
         let matching: Vec<&Representation> = reps.iter().filter(|r| &r.id == id).collect();
         if matching.is_empty() {
-            return Err(format!("step {n}: no representation with id {id:?}"));
+            return Err(MotionError::Step {
+                n,
+                problem: StepProblem::NoRepresentation(id.clone()),
+            });
         }
         if opacity.is_some() && matching.iter().any(|r| !uses_opacity(r.kind)) {
-            return Err(format!(
-                "step {n}: representation {id:?} does not use opacity (only Surface and Interaction do)"
-            ));
+            return Err(MotionError::Step {
+                n,
+                problem: StepProblem::NoOpacity(id.clone()),
+            });
         }
     }
     Ok(())
