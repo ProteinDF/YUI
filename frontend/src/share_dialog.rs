@@ -7,6 +7,7 @@ use iced::{Alignment, Element, Length};
 use serde::Deserialize;
 
 use crate::canvas::dialog_label_width;
+use crate::i18n::error::UiError;
 use crate::i18n::{self, Lang, Msg, tr};
 
 /// 一覧に出る、有効な招待（秘密は含まない）
@@ -161,6 +162,7 @@ pub async fn create_invite(
     http_base: String,
     role: InviteRole,
     lifetime: Lifetime,
+    lang: Lang,
 ) -> Result<CreatedInvite, String> {
     let body =
         serde_json::json!({ "role": role.as_str(), "ttl_secs": lifetime.secs() }).to_string();
@@ -169,29 +171,32 @@ pub async fn create_invite(
         &format!("{http_base}/api/invites"),
         Some(body),
     )
-    .await?;
-    serde_json::from_str(&text).map_err(|e| format!("unexpected answer: {e}"))
+    .await
+    .map_err(|e| e.text(lang))?;
+    serde_json::from_str(&text).map_err(|e| UiError::UnexpectedAnswer(e.to_string()).text(lang))
 }
 
 /// 有効な招待の一覧（`GET /api/invites`）
-pub async fn list_invites(http_base: String) -> Result<Vec<InviteInfo>, String> {
+pub async fn list_invites(http_base: String, lang: Lang) -> Result<Vec<InviteInfo>, String> {
     let text = crate::backend_auth::send_text(
         reqwest::Method::GET,
         &format!("{http_base}/api/invites"),
         None,
     )
-    .await?;
-    serde_json::from_str(&text).map_err(|e| format!("unexpected answer: {e}"))
+    .await
+    .map_err(|e| e.text(lang))?;
+    serde_json::from_str(&text).map_err(|e| UiError::UnexpectedAnswer(e.to_string()).text(lang))
 }
 
 /// 招待の取り消し（`DELETE /api/invites/{id}`）。成功したら、取り消した ID を返す。
-pub async fn revoke_invite(http_base: String, id: String) -> Result<String, String> {
+pub async fn revoke_invite(http_base: String, id: String, lang: Lang) -> Result<String, String> {
     crate::backend_auth::send_text(
         reqwest::Method::DELETE,
         &format!("{http_base}/api/invites/{id}"),
         None,
     )
-    .await?;
+    .await
+    .map_err(|e| e.text(lang))?;
     Ok(id)
 }
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: The Yui development team
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, tr};
 use std::path::Path;
 
@@ -94,26 +95,29 @@ pub fn asks_on_click(filename: &str) -> bool {
 }
 
 /// backend経由でファイル内容を取得する（RESTエンドポイント /api/fs/read を呼び出す）
-pub async fn fetch_file_bytes_backend(url: String) -> Result<Vec<u8>, String> {
+pub async fn fetch_file_bytes_backend(url: String, lang: Lang) -> Result<Vec<u8>, String> {
     let resp = crate::backend_auth::get(&url)
         .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| UiError::HttpRequest(e.to_string()).text(lang))?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP status error: {}", resp.status()));
+        return Err(UiError::HttpStatus(resp.status().to_string()).text(lang));
     }
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("Failed to read response body: {e}"))?;
+        .map_err(|e| UiError::ResponseBody(e.to_string()).text(lang))?;
     Ok(bytes.to_vec())
 }
 
 /// ローカルファイルシステムから内容を取得する（ネイティブ限定）
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_file_bytes_local(path: std::path::PathBuf) -> Result<Vec<u8>, String> {
+pub async fn fetch_file_bytes_local(
+    path: std::path::PathBuf,
+    lang: Lang,
+) -> Result<Vec<u8>, String> {
     tokio::fs::read(&path)
         .await
-        .map_err(|e| format!("Failed to read local file: {e}"))
+        .map_err(|e| UiError::ReadLocalFile(e.to_string()).text(lang))
 }
 
 /// デコードとディスパッチのアクション（I/Oを伴わない純粋な判定）
@@ -121,7 +125,7 @@ pub async fn fetch_file_bytes_local(path: std::path::PathBuf) -> Result<Vec<u8>,
 pub enum DispatchContentAction {
     TextEditor {
         filename: String,
-        content: Result<String, String>,
+        content: Result<String, UiError>,
     },
     StructureViewer {
         filename: String,
@@ -129,7 +133,7 @@ pub enum DispatchContentAction {
     },
     WorkspaceStateImport {
         filename: String,
-        content: Result<String, String>,
+        content: Result<String, UiError>,
     },
     Trajectory {
         filename: String,
@@ -153,7 +157,7 @@ pub fn determine_dispatch_action(
         FileOpenHandler::TextEditor => {
             let content = std::str::from_utf8(bytes)
                 .map(|s| s.to_string())
-                .map_err(|e| format!("Invalid UTF-8 sequence: {e}"));
+                .map_err(|e| UiError::InvalidUtf8(e.to_string()));
             DispatchContentAction::TextEditor { filename, content }
         }
         FileOpenHandler::StructureViewer => DispatchContentAction::StructureViewer {
@@ -167,7 +171,7 @@ pub fn determine_dispatch_action(
         FileOpenHandler::WorkspaceStateImport => {
             let content = std::str::from_utf8(bytes)
                 .map(|s| s.to_string())
-                .map_err(|e| format!("Invalid UTF-8 sequence: {e}"));
+                .map_err(|e| UiError::InvalidUtf8(e.to_string()));
             DispatchContentAction::WorkspaceStateImport { filename, content }
         }
     }

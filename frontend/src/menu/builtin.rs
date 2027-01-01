@@ -956,20 +956,7 @@ fn register_tree_context_menu(menus: &mut MenuRegistry) {
 /// `TreeContextTarget::label` はアクションやステータスバーにも使う英語の名前なので、表示だけを訳す。
 /// 訳すのはモデルと鎖の行で、残基と原子の名前はそのまま出す。
 fn tree_node_title(lang: Lang, target: &TreeContextTarget) -> String {
-    let translated = if target.key.starts_with("m:") {
-        target
-            .label
-            .strip_prefix("Model ")
-            .map(|key| i18n::model_node_label(lang, key))
-    } else if target.key.starts_with("c:") {
-        target
-            .label
-            .strip_prefix("Chain ")
-            .map(|key| i18n::chain_node_label(lang, key))
-    } else {
-        None
-    };
-    translated.unwrap_or_else(|| target.label.clone())
+    i18n::tree_node_name(lang, &target.key, &target.label)
 }
 
 fn register_file_context_menu(menus: &mut MenuRegistry) {

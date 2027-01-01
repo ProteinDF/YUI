@@ -16,6 +16,7 @@ use iced::{Alignment, Element, Length};
 
 use crate::camera_anim::{ROCK_AMPLITUDE_DEG, ROCK_PERIOD_S, rock_offset_deg};
 use crate::canvas::{CanvasAction, CanvasOptions, dialog_label_width};
+use crate::i18n::error::UiError;
 use crate::i18n::{self, Lang, Msg, tr};
 use crate::motion::{Motion, parse_motion};
 use crate::stereo::{StereoAction, StereoMode, StereoOptions};
@@ -46,7 +47,7 @@ pub enum MotionState {
     /// 読めて、検査も通った
     Loaded { name: String, motion: Arc<Motion> },
     /// 読めなかった、または検査で誤りが見つかった。`name` は選んだファイル名（読む前の失敗では空）
-    Failed { name: String, error: String },
+    Failed { name: String, error: UiError },
 }
 
 impl MotionState {
@@ -65,7 +66,10 @@ impl MotionState {
                 name,
                 motion: Arc::new(motion),
             },
-            Err(error) => MotionState::Failed { name, error },
+            Err(error) => MotionState::Failed {
+                name,
+                error: UiError::Motion(error),
+            },
         }
     }
 }
@@ -220,7 +224,7 @@ pub fn ffmpeg_args(dir: &Path, fps: u32, output: &Path) -> Vec<String> {
 
 /// ffmpeg で MP4 にする。ffmpeg がなければ `Ok(None)`、できたら `Ok(Some(出力のパス))`。
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_ffmpeg(dir: &Path, fps: u32) -> Result<Option<PathBuf>, String> {
+pub fn run_ffmpeg(dir: &Path, fps: u32) -> Result<Option<PathBuf>, UiError> {
     let output = dir.join("movie.mp4");
     match std::process::Command::new("ffmpeg")
         .args(ffmpeg_args(dir, fps, &output))
@@ -230,12 +234,12 @@ pub fn run_ffmpeg(dir: &Path, fps: u32) -> Result<Option<PathBuf>, String> {
         .output()
     {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("ffmpeg could not be started: {e}")),
+        Err(e) => Err(UiError::FfmpegStart(e.to_string())),
         Ok(out) if out.status.success() => Ok(Some(output)),
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
             let tail: String = err.lines().rev().take(3).collect::<Vec<_>>().join(" / ");
-            Err(format!("ffmpeg failed: {tail}"))
+            Err(UiError::FfmpegFailed(tail))
         }
     }
 }
@@ -251,7 +255,7 @@ impl std::fmt::Debug for SharedRenderer {
 }
 
 /// GPU を用意する
-pub async fn create_renderer() -> Result<SharedRenderer, String> {
+pub async fn create_renderer() -> Result<SharedRenderer, UiError> {
     OffscreenRenderer::new()
         .await
         .map(|r| SharedRenderer(Arc::new(Mutex::new(r))))
@@ -278,7 +282,7 @@ pub async fn render_frame_png(
     height: u32,
     smoothing: u32,
     surface_work: Option<SurfaceWork>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, UiError> {
     render_frame_png_with_stereo(
         renderer,
         primitive,
@@ -306,7 +310,7 @@ pub async fn render_frame_stereo_png(
     height: u32,
     smoothing: u32,
     surface_work: Option<SurfaceWork>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, UiError> {
     render_frame_png_with_stereo(
         renderer,
         stereo.left,
@@ -327,7 +331,7 @@ async fn render_frame_png_with_stereo(
     height: u32,
     smoothing: u32,
     surface_work: Option<SurfaceWork>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, UiError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         tokio::task::spawn_blocking(move || {
@@ -342,7 +346,7 @@ async fn render_frame_png_with_stereo(
             ))
         })
         .await
-        .map_err(|e| format!("The frame could not be rendered: {e}"))?
+        .map_err(|e| UiError::FrameRender(e.to_string()))?
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -365,7 +369,7 @@ async fn render_frame_eye(
     width: u32,
     height: u32,
     factor: u32,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32), UiError> {
     let rgba = r.render(primitive, width * factor, height * factor).await?;
     Ok(downsample_box(
         &rgba,
@@ -386,7 +390,7 @@ async fn render_frame_png_inner(
     height: u32,
     smoothing: u32,
     surface_work: Option<SurfaceWork>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, UiError> {
     if let Some(work) = surface_work {
         let results = crate::surface_render::process_surface_build_requests(&work.requests);
         let entries = work.ctx.entries_from_results(results);
@@ -399,10 +403,7 @@ async fn render_frame_png_inner(
         }
         primitive.surface_batches = batches;
     }
-    let mut r = renderer
-        .0
-        .lock()
-        .map_err(|_| "The renderer is no longer usable".to_string())?;
+    let mut r = renderer.0.lock().map_err(|_| UiError::RendererUnusable)?;
     let max = r.gpu.device.limits().max_texture_dimension_2d;
     let factor = crate::viewport::offscreen::fit_supersample(width, height, smoothing, max);
     let (small, w, h) = render_frame_eye(&mut r, &primitive, width, height, factor).await?;
@@ -427,9 +428,12 @@ pub async fn render_frame_to_file(
     smoothing: u32,
     path: PathBuf,
     surface_work: Option<SurfaceWork>,
-) -> Result<(), String> {
+) -> Result<(), UiError> {
     let png = render_frame_png(renderer, primitive, width, height, smoothing, surface_work).await?;
-    std::fs::write(&path, png).map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+    std::fs::write(&path, png).map_err(|e| UiError::WritePath {
+        path: path.display().to_string(),
+        error: e.to_string(),
+    })
 }
 
 /// 左右 2 つの視点を描いて SBS PNG にし、`path` に書く（デスクトップ版）。
@@ -442,10 +446,13 @@ pub async fn render_frame_stereo_to_file(
     smoothing: u32,
     path: PathBuf,
     surface_work: Option<SurfaceWork>,
-) -> Result<(), String> {
+) -> Result<(), UiError> {
     let png =
         render_frame_stereo_png(renderer, stereo, width, height, smoothing, surface_work).await?;
-    std::fs::write(&path, png).map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+    std::fs::write(&path, png).map_err(|e| UiError::WritePath {
+        path: path.display().to_string(),
+        error: e.to_string(),
+    })
 }
 
 /// 保存先のフォルダをダイアログで選ぶ。キャンセルは `Ok(None)`。
@@ -459,7 +466,7 @@ pub async fn choose_folder(lang: Lang) -> Result<Option<PathBuf>, String> {
 }
 
 /// 動きのファイルを選ぶダイアログ。ファイル名と中身の文字列を返す（キャンセルは `None`）。
-pub async fn open_motion_dialog(lang: Lang) -> Result<Option<(String, String)>, String> {
+pub async fn open_motion_dialog(lang: Lang) -> Result<Option<(String, String)>, UiError> {
     let Some(handle) = rfd::AsyncFileDialog::new()
         .set_title(tr(lang, Msg::ChooseMotionFileTitle))
         .add_filter(tr(lang, Msg::FilterMotionFile), &["yaml", "yml"])
@@ -470,7 +477,10 @@ pub async fn open_motion_dialog(lang: Lang) -> Result<Option<(String, String)>, 
     };
     let name = handle.file_name();
     let bytes = handle.read().await;
-    let text = String::from_utf8(bytes).map_err(|e| format!("'{name}' is not UTF-8 text: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|e| UiError::NotUtf8 {
+        name: name.clone(),
+        error: e.to_string(),
+    })?;
     Ok(Some((name, text)))
 }
 
@@ -493,7 +503,7 @@ pub async fn save_zip(
     handle
         .write(&zip)
         .await
-        .map_err(|e| format!("Failed to save the zip: {e}"))?;
+        .map_err(|e| UiError::SaveZip(e.to_string()).text(lang))?;
     Ok(Some(name))
 }
 
@@ -566,8 +576,10 @@ pub fn view_movie_dialog<'a, Message: Clone + 'a>(
             motion.total_seconds().into(),
             motion.fps,
         ),
-        MotionState::Failed { name, error } if name.is_empty() => format!("Error: {error}"),
-        MotionState::Failed { name, error } => format!("{name}: {error}"),
+        MotionState::Failed { name, error } if name.is_empty() => {
+            i18n::error_prefix_label(lang, &error.text(lang))
+        }
+        MotionState::Failed { name, error } => format!("{name}: {}", error.text(lang)),
     };
     let motion_file = row![
         label(tr(lang, Msg::FileLabel)),

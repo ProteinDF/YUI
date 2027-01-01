@@ -753,6 +753,40 @@ fn texts(
 }
 
 #[test]
+fn test_long_status_message_stays_in_one_line_left_of_the_fields() {
+    use crate::i18n::Lang;
+    use crate::status_bar::{STATUS_BAR_HEIGHT, StatusMessage};
+    let message = "a long status message ".repeat(30);
+    for (lang, connection) in [(Lang::En, "atoms"), (Lang::Ja, "原子")] {
+        let mut app = app_with_structure();
+        app.lang = lang;
+        app.status_message = Some(StatusMessage::error(message.clone()));
+        let _gpu = crate::test_gpu::lock();
+        let mut ui =
+            iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+        let found = texts(&mut ui);
+        let bar_top = app.window_size.height - STATUS_BAR_HEIGHT;
+        let shown = found
+            .iter()
+            .find(|t| t.0 == message)
+            .expect("the message is on the screen");
+        // 右側の原子数・結合数の欄（帯の中にあるもの）
+        let counts = found
+            .iter()
+            .find(|t| t.1.y >= bar_top && t.0.contains(connection) && t.0 != message)
+            .expect("the atom counts are on the screen");
+        let visible = shown.2.expect("the message is visible");
+        assert!(
+            visible.x + visible.width <= counts.1.x,
+            "{visible:?} {counts:?}"
+        );
+        assert!(shown.1.y >= bar_top, "{:?}", shown.1);
+        // 折り返さない（行の高さは、文字の大きさの 1.3 倍）
+        assert!(shown.1.height < 12.0 * 1.3 + 0.5, "{:?}", shown.1);
+    }
+}
+
+#[test]
 fn test_every_menu_item_fits_in_one_line_in_both_languages() {
     use crate::i18n::Lang;
     use crate::menu::MenuItem;
@@ -1983,10 +2017,10 @@ fn test_structure_tree_switches_between_english_and_japanese() {
         &[("モデル:", 11.0), ("すべて", 10.0), ("20 モデル", 10.0)],
     );
 
-    // 日本語の行を選んでも、アクションに載る名前は英語のまま
+    // 日本語の行を選ぶと、状態の表示も日本語になる（アクションに載る名前は英語のまま）
     assert!(click(&mut app, &format!("モデル {model}")));
     let status = app.status_message.as_ref().expect("a status message");
-    let wanted = format!("Selected Model {model} from Structure Tree");
+    let wanted = format!("構造ツリーから モデル {model} を選択しました");
     assert!(status.text.contains(&wanted), "{}", status.text);
     assert!(click(&mut app, "すべて"));
     assert_eq!(app.state.active_model, None);

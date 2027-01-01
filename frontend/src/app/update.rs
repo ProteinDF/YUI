@@ -3,6 +3,7 @@ use iced::widget::pane_grid;
 
 use crate::context_menu::{ContextMenuAction, ContextMenuTarget};
 use crate::file_open_dispatch::{self, FileOpenHandler};
+use crate::i18n::status::Status;
 use crate::menu_bar::{self, MenuAction};
 use crate::named_selections::{NamedSelectionAction, generate_unique_selection_name};
 use crate::pane_view::default_pane_views;
@@ -31,7 +32,7 @@ impl Yui {
                 let url = state_sync::derive_http_fs_read_url(base_url, &path);
                 let path_clone = path.clone();
                 Task::perform(
-                    file_open_dispatch::fetch_file_bytes_backend(url),
+                    file_open_dispatch::fetch_file_bytes_backend(url, self.lang),
                     move |result| Message::FileContentFetched {
                         path: path_clone,
                         handler,
@@ -45,7 +46,7 @@ impl Yui {
                     let full_path = root.join(&path);
                     let path_clone = path.clone();
                     Task::perform(
-                        file_open_dispatch::fetch_file_bytes_local(full_path),
+                        file_open_dispatch::fetch_file_bytes_local(full_path, self.lang),
                         move |result| Message::FileContentFetched {
                             path: path_clone,
                             handler,
@@ -54,26 +55,26 @@ impl Yui {
                     )
                 } else {
                     let path_clone = path.clone();
-                    Task::perform(
-                        async { Err("No local folder opened".to_string()) },
-                        move |result| Message::FileContentFetched {
+                    let error = Status::NoLocalFolder.text(self.lang);
+                    Task::perform(async move { Err(error) }, move |result| {
+                        Message::FileContentFetched {
                             path: path_clone,
                             handler,
                             result,
-                        },
-                    )
+                        }
+                    })
                 }
             }
             _ => {
                 let path_clone = path.clone();
-                Task::perform(
-                    async { Err("Filesystem is unavailable".to_string()) },
-                    move |result| Message::FileContentFetched {
+                let error = Status::FilesystemUnavailable.text(self.lang);
+                Task::perform(async move { Err(error) }, move |result| {
+                    Message::FileContentFetched {
                         path: path_clone,
                         handler,
                         result,
-                    },
-                )
+                    }
+                })
             }
         }
     }
@@ -95,8 +96,9 @@ impl Yui {
                     Err(e) => {
                         // 未登録のコマンドや引数の誤りでは、何もせず、警告を出す（アプリを止めない）
                         eprintln!("Warning: {e}");
-                        self.status_message =
-                            Some(StatusMessage::warning(format!("Command failed: {e}")));
+                        self.status_message = Some(StatusMessage::warning(
+                            Status::CommandFailed { error: &e }.text(self.lang),
+                        ));
                     }
                 }
             }
@@ -120,16 +122,25 @@ impl Yui {
                         &error,
                         crate::plugins::is_on_demand(&plugin),
                     );
-                    let reason = error.reason().to_string();
+                    let reason = error.reason().text(self.lang);
                     if unusable {
-                        crate::plugin_menu::mark_failed(&plugin, &reason);
-                        self.status_message = Some(StatusMessage::warning(format!(
-                            "Plugin {plugin} failed and was disabled: {reason}"
-                        )));
+                        // 理由は種類で残す（一覧では表示の言語で、ログには英語で出る）
+                        crate::plugin_menu::mark_failed(&plugin, error.reason().clone());
+                        self.status_message = Some(StatusMessage::warning(
+                            Status::PluginDisabled {
+                                plugin: &plugin,
+                                reason: &reason,
+                            }
+                            .text(self.lang),
+                        ));
                     } else {
-                        self.status_message = Some(StatusMessage::warning(format!(
-                            "Plugin {plugin}: the command failed: {reason}"
-                        )));
+                        self.status_message = Some(StatusMessage::warning(
+                            Status::PluginCommandFailed {
+                                plugin: &plugin,
+                                reason: &reason,
+                            }
+                            .text(self.lang),
+                        ));
                     }
                 }
             }
@@ -183,7 +194,10 @@ impl Yui {
                                 crate::i18n::tr(self.lang, crate::i18n::Msg::PluginSaved)
                                     .to_string()
                             }
-                            Err(e) => format!("Could not save: {e}"),
+                            Err(e) => Status::CouldNotSave {
+                                error: &e.text(self.lang),
+                            }
+                            .text(self.lang),
                         });
                     self.plugin_rows = crate::plugin_list::rows(
                         crate::plugins::plugins_dir().as_deref(),
@@ -589,18 +603,21 @@ impl Yui {
                         self.update_resolved_interactions();
                         self.update_model_atom_ranges();
                         self.apply_loaded_camera();
-                        self.status_message = Some(StatusMessage::info(format!(
-                            "Loaded workspace from '{file_name}'"
-                        )));
+                        self.status_message = Some(StatusMessage::info(
+                            Status::LoadedWorkspace { file: &file_name }.text(self.lang),
+                        ));
                         task = Task::batch([
                             self.trigger_surface_rebuild(),
                             self.sync_cube_with_workspace(),
                         ]);
                     }
                     Err(e) => {
-                        self.status_message = Some(StatusMessage::error(format!(
-                            "Failed to parse workspace: {e}"
-                        )));
+                        self.status_message = Some(StatusMessage::error(
+                            Status::WorkspaceParseFailed {
+                                error: &e.text(self.lang),
+                            }
+                            .text(self.lang),
+                        ));
                     }
                 }
             }
@@ -608,47 +625,54 @@ impl Yui {
                 // ユーザーによるキャンセル: 何もしない（状態を変えない）
             }
             Message::WorkspaceFileOpened(Err(e)) => {
-                self.status_message = Some(StatusMessage::error(format!("Error: {e}")));
+                self.status_message = Some(StatusMessage::error(
+                    Status::WorkspaceOpenFailed { error: &e }.text(self.lang),
+                ));
             }
             Message::WorkspaceFileSaved(Ok(Some((file_name, path)))) => {
                 self.current_workspace_file_name = Some(file_name.clone());
                 self.current_workspace_path = path;
-                self.status_message = Some(StatusMessage::info(format!(
-                    "Saved workspace to '{file_name}'"
-                )));
+                self.status_message = Some(StatusMessage::info(
+                    Status::SavedWorkspace { file: &file_name }.text(self.lang),
+                ));
             }
             Message::WorkspaceFileSaved(Ok(None)) => {
                 // ユーザーによるキャンセル: 何もしない
             }
             Message::WorkspaceFileSaved(Err(e)) => {
-                self.status_message = Some(StatusMessage::error(format!("Error: {e}")));
+                self.status_message = Some(StatusMessage::error(
+                    Status::WorkspaceSaveFailed { error: &e }.text(self.lang),
+                ));
             }
             Message::StructureExported(Ok(Some((file_name, path)))) => {
-                let msg = match path {
-                    Some(p) => format!("Exported structure to '{}'", p.display()),
-                    None => format!("Exported structure to '{file_name}'"),
-                };
-                self.status_message = Some(StatusMessage::info(msg));
+                let target = path.map_or(file_name, |p| p.display().to_string());
+                self.status_message = Some(StatusMessage::info(
+                    Status::ExportedStructure { target: &target }.text(self.lang),
+                ));
             }
             Message::StructureExported(Ok(None)) => {
                 // ユーザーによるキャンセル: 何もしない
             }
             Message::StructureExported(Err(e)) => {
-                self.status_message = Some(StatusMessage::error(format!("Error: {e}")));
+                self.status_message = Some(StatusMessage::error(
+                    Status::StructureSaveFailed { error: &e }.text(self.lang),
+                ));
             }
             Message::ImageExported(Ok(Some((file_name, path)))) => {
-                let msg = match path {
-                    Some(p) => format!("Exported image to '{}'", p.display()),
-                    None => format!("Exported image to '{file_name}'"),
-                };
-                self.status_message = Some(StatusMessage::info(msg));
+                let target = path.map_or(file_name, |p| p.display().to_string());
+                self.status_message = Some(StatusMessage::info(
+                    Status::ExportedImage { target: &target }.text(self.lang),
+                ));
             }
             Message::ImageExported(Ok(None)) => {
                 // ユーザーによるキャンセル。「描画中」などの表示を残さない
-                self.status_message = Some(StatusMessage::info("Export cancelled.".to_string()));
+                self.status_message =
+                    Some(StatusMessage::info(Status::ExportCancelled.text(self.lang)));
             }
             Message::ImageExported(Err(e)) => {
-                self.status_message = Some(StatusMessage::error(format!("Error: {e}")));
+                self.status_message = Some(StatusMessage::error(
+                    Status::ImageSaveFailed { error: &e }.text(self.lang),
+                ));
             }
         }
         task
@@ -660,7 +684,9 @@ impl Yui {
     ) -> Task<Message> {
         let mut task = Task::none();
         if let project_tree_pane::ProjectTreePaneMessage::FileSelected(ref path) = msg {
-            self.status_message = Some(StatusMessage::info(format!("Selected: {path}")));
+            self.status_message = Some(StatusMessage::info(
+                Status::Selected { path }.text(self.lang),
+            ));
             let candidates = file_open_dispatch::candidate_handlers_for_extension(path);
             if candidates.len() > 1 && file_open_dispatch::asks_on_click(path) {
                 self.pending_open_choice = Some((path.clone(), candidates));
@@ -700,9 +726,13 @@ impl Yui {
     ) -> Task<Message> {
         match result {
             Err(e) => {
-                self.status_message = Some(StatusMessage::error(format!(
-                    "Failed to fetch '{path}': {e}"
-                )));
+                self.status_message = Some(StatusMessage::error(
+                    Status::FetchFailed {
+                        path: &path,
+                        error: &e,
+                    }
+                    .text(self.lang),
+                ));
             }
             Ok(bytes) => {
                 let action = file_open_dispatch::determine_dispatch_action(&path, handler, &bytes);
@@ -719,8 +749,12 @@ impl Yui {
                                 self.open_text_document(filename, native_path, &content_text);
                             }
                             Err(e) => {
-                                self.status_message =
-                                    Some(StatusMessage::error(format!("Error: {e}")));
+                                self.status_message = Some(StatusMessage::error(
+                                    Status::TextOpenFailed {
+                                        error: &e.text(self.lang),
+                                    }
+                                    .text(self.lang),
+                                ));
                             }
                         }
                     }
@@ -740,21 +774,30 @@ impl Yui {
                                 self.request_camera_fit();
                                 let atom_count = self.state.molecule.atoms.len();
                                 let bond_count = self.state.molecule.bonds.len();
-                                self.status_message = Some(StatusMessage::info(format!(
-                                    "Loaded structure '{filename}': {atom_count} atoms, {bond_count} bonds"
-                                )));
+                                self.status_message = Some(StatusMessage::info(
+                                    Status::LoadedStructure {
+                                        file: &filename,
+                                        atoms: atom_count,
+                                        bonds: bond_count,
+                                    }
+                                    .text(self.lang),
+                                ));
                                 return self.trigger_surface_rebuild();
                             }
                             Err(e) => {
-                                self.status_message = Some(StatusMessage::error(format!(
-                                    "Failed to load structure '{filename}': {e}"
-                                )));
+                                self.status_message = Some(StatusMessage::error(
+                                    Status::StructureLoadFailed {
+                                        file: &filename,
+                                        error: &e.to_string(),
+                                    }
+                                    .text(self.lang),
+                                ));
                             }
                         }
                     }
                     file_open_dispatch::DispatchContentAction::Trajectory { filename, bytes } => {
                         return Task::perform(
-                            crate::trajectory::open_from_bytes(filename, bytes),
+                            crate::trajectory::open_from_bytes(filename, bytes, self.lang),
                             Message::TrajectoryOpened,
                         );
                     }
@@ -769,22 +812,31 @@ impl Yui {
                                 self.update_resolved_interactions();
                                 self.update_model_atom_ranges();
                                 self.apply_loaded_camera();
-                                self.status_message = Some(StatusMessage::info(format!(
-                                    "Imported workspace state from '{filename}'"
-                                )));
+                                self.status_message = Some(StatusMessage::info(
+                                    Status::ImportedWorkspaceState { file: &filename }
+                                        .text(self.lang),
+                                ));
                                 return Task::batch([
                                     self.trigger_surface_rebuild(),
                                     self.sync_cube_with_workspace(),
                                 ]);
                             }
                             Err(e) => {
-                                self.status_message = Some(StatusMessage::error(format!(
-                                    "Failed to parse workspace state: {e}"
-                                )));
+                                self.status_message = Some(StatusMessage::error(
+                                    Status::WorkspaceStateParseFailed {
+                                        error: &e.text(self.lang),
+                                    }
+                                    .text(self.lang),
+                                ));
                             }
                         },
                         Err(e) => {
-                            self.status_message = Some(StatusMessage::error(e));
+                            self.status_message = Some(StatusMessage::error(
+                                Status::WorkspaceStateReadFailed {
+                                    error: &e.text(self.lang),
+                                }
+                                .text(self.lang),
+                            ));
                         }
                     },
                 }
@@ -813,9 +865,7 @@ impl Yui {
                 self.update_resolved_interactions();
                 self.update_model_atom_ranges();
                 self.request_camera_fit();
-                self.status_message = Some(StatusMessage::info(
-                    "Created new empty AppState.".to_string(),
-                ));
+                self.status_message = Some(StatusMessage::info(Status::NewState.text(self.lang)));
                 return Task::batch([
                     self.trigger_surface_rebuild(),
                     self.sync_cube_with_workspace(),
@@ -863,8 +913,12 @@ impl Yui {
                         }
                     },
                     Err(e) => {
-                        self.status_message =
-                            Some(StatusMessage::error(format!("Export failed: {e}")));
+                        self.status_message = Some(StatusMessage::error(
+                            Status::WorkspaceSerializeFailed {
+                                error: &e.text(self.lang),
+                            }
+                            .text(self.lang),
+                        ));
                     }
                 }
             }
@@ -884,8 +938,12 @@ impl Yui {
                         );
                     }
                     Err(e) => {
-                        self.status_message =
-                            Some(StatusMessage::error(format!("Export failed: {e}")));
+                        self.status_message = Some(StatusMessage::error(
+                            Status::WorkspaceSerializeFailed {
+                                error: &e.text(self.lang),
+                            }
+                            .text(self.lang),
+                        ));
                     }
                 }
             }
@@ -893,7 +951,7 @@ impl Yui {
                 self.active_menu = None;
                 let Some(atom_group) = self.state.atom_group.clone() else {
                     self.status_message = Some(StatusMessage::warning(
-                        "No structure loaded to export.".to_string(),
+                        Status::NoStructureToExport.text(self.lang),
                     ));
                     return Task::none();
                 };
@@ -914,7 +972,7 @@ impl Yui {
                 self.active_menu = None;
                 if !super::has_structure(&self.state) {
                     self.status_message = Some(StatusMessage::warning(
-                        "No structure loaded to export.".to_string(),
+                        Status::NoStructureToExport.text(self.lang),
                     ));
                     return Task::none();
                 }
@@ -926,7 +984,7 @@ impl Yui {
                 self.active_menu = None;
                 if !super::has_structure(&self.state) {
                     self.status_message = Some(StatusMessage::warning(
-                        "No structure loaded to export.".to_string(),
+                        Status::NoStructureToExport.text(self.lang),
                     ));
                     return Task::none();
                 }
@@ -946,19 +1004,17 @@ impl Yui {
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.status_message = Some(StatusMessage::warning(
-                        "Quit is not available in browser environment.".to_string(),
+                        Status::QuitUnavailableInBrowser.text(self.lang),
                     ));
                 }
             }
             MenuAction::ViewResetCamera => {
                 self.active_menu = None;
                 self.request_smooth_camera_fit();
-                let text = if super::has_structure(&self.state) {
-                    "Camera reset to fit the structure."
-                } else {
-                    "Camera position reset to default."
-                };
-                self.status_message = Some(StatusMessage::info(text.to_string()));
+                let has_structure = super::has_structure(&self.state);
+                self.status_message = Some(StatusMessage::info(
+                    Status::CameraReset { has_structure }.text(self.lang),
+                ));
             }
             MenuAction::ViewSetBackgroundColor(color) => {
                 self.active_menu = None;
@@ -991,26 +1047,24 @@ impl Yui {
                 self.active_menu = None;
                 self.theme = kind;
                 // 選んだテーマを利用者ごとの設定に残す。保存できなくても、このまま使い続ける
+                let lang = self.lang;
+                let status =
+                    |error: Option<&str>| Status::ThemeChanged { theme: kind, error }.text(lang);
                 self.status_message = Some(match crate::user_settings::save_theme(kind) {
-                    Ok(()) => StatusMessage::info(format!("Theme: {}", kind.label())),
-                    Err(e) => StatusMessage::warning(format!(
-                        "Theme: {} (could not save the setting: {e})",
-                        kind.label()
-                    )),
+                    Ok(()) => StatusMessage::info(status(None)),
+                    Err(e) => StatusMessage::warning(status(Some(&e.text(lang)))),
                 });
             }
             MenuAction::ViewSetSelectionHighlight(style) => {
                 self.active_menu = None;
                 self.highlight = style;
                 // 選んだ方法を利用者ごとの設定に残す。保存できなくても、このまま使い続ける
+                let lang = self.lang;
+                let status =
+                    |error: Option<&str>| Status::HighlightChanged { style, error }.text(lang);
                 self.status_message = Some(match crate::user_settings::save_highlight(style) {
-                    Ok(()) => {
-                        StatusMessage::info(format!("Selection highlight: {}", style.label()))
-                    }
-                    Err(e) => StatusMessage::warning(format!(
-                        "Selection highlight: {} (could not save the setting: {e})",
-                        style.label()
-                    )),
+                    Ok(()) => StatusMessage::info(status(None)),
+                    Err(e) => StatusMessage::warning(status(Some(&e.text(lang)))),
                 });
             }
             MenuAction::ViewSetLanguage(setting) => {
@@ -1022,11 +1076,6 @@ impl Yui {
                     LanguageSetting::Auto => *self.os_lang.get_or_insert_with(self.detect_os_lang),
                     other => other.resolve(),
                 };
-                let name = match setting {
-                    LanguageSetting::Auto => "Auto",
-                    LanguageSetting::En => "English",
-                    LanguageSetting::Ja => "Japanese",
-                };
                 // 選んだ言語を利用者ごとの設定に残す。保存できなくても、このまま使い続ける
                 let saved = match &self.language_store {
                     super::LanguageStore::User => crate::user_settings::save_language(setting),
@@ -1036,11 +1085,13 @@ impl Yui {
                         crate::user_settings::save_language_at(path, setting)
                     }
                 };
+                // 知らせは、切り替えた後の言語で出す
+                let lang = self.lang;
+                let status =
+                    |error: Option<&str>| Status::LanguageChanged { setting, error }.text(lang);
                 self.status_message = Some(match saved {
-                    Ok(()) => StatusMessage::info(format!("Language: {name}")),
-                    Err(e) => StatusMessage::warning(format!(
-                        "Language: {name} (could not save the setting: {e})"
-                    )),
+                    Ok(()) => StatusMessage::info(status(None)),
+                    Err(e) => StatusMessage::warning(status(Some(&e.text(lang)))),
                 });
             }
             MenuAction::ViewToggleCameraLink => {
@@ -1083,7 +1134,10 @@ impl Yui {
             }
             MenuAction::FileOpenCube => {
                 self.active_menu = None;
-                return Task::perform(crate::cube_view::open_cube_dialog(), Message::CubeOpened);
+                return Task::perform(
+                    crate::cube_view::open_cube_dialog(self.lang),
+                    Message::CubeOpened,
+                );
             }
             MenuAction::FileCloseCube => {
                 self.active_menu = None;
@@ -1096,7 +1150,7 @@ impl Yui {
             MenuAction::FileOpenTextFile => {
                 self.active_menu = None;
                 return Task::perform(
-                    crate::text_editor_pane::open_file_dialog(),
+                    crate::text_editor_pane::open_file_dialog(self.lang),
                     Message::TextFileOpened,
                 );
             }
@@ -1168,7 +1222,9 @@ impl Yui {
                 } else {
                     self.state.representations.push(rep);
                 }
-                self.status_message = Some(StatusMessage::info(format!("Hidden atom #{id}")));
+                self.status_message = Some(StatusMessage::info(
+                    Status::HiddenAtom { atom_id: id }.text(self.lang),
+                ));
             }
             ContextMenuAction::ShowAs { atom_id, kind } => {
                 self.context_menu = None;
@@ -1189,9 +1245,9 @@ impl Yui {
                 } else {
                     self.state.representations.push(rep);
                 }
-                self.status_message = Some(StatusMessage::info(format!(
-                    "Changed representation of atom #{atom_id} to {kind:?}"
-                )));
+                self.status_message = Some(StatusMessage::info(
+                    Status::AtomRepresentationChanged { atom_id, kind }.text(self.lang),
+                ));
             }
             ContextMenuAction::ColorBy { atom_id, scheme } => {
                 self.context_menu = None;
@@ -1212,18 +1268,22 @@ impl Yui {
                 } else {
                     self.state.representations.push(rep);
                 }
-                self.status_message = Some(StatusMessage::info(format!(
-                    "Changed color scheme of atom #{atom_id}"
-                )));
+                self.status_message = Some(StatusMessage::info(
+                    Status::AtomColorChanged { atom_id }.text(self.lang),
+                ));
             }
             ContextMenuAction::SaveAtomAsNamedSelection(atom_id) => {
                 self.context_menu = None;
                 let selector = Selector::AtomIds(vec![atom_id as u32]);
                 let name = generate_unique_selection_name(&self.state.named_selections);
                 self.state.named_selections.insert(name.clone(), selector);
-                self.status_message = Some(StatusMessage::info(format!(
-                    "Saved atom #{atom_id} as named selection '{name}'"
-                )));
+                self.status_message = Some(StatusMessage::info(
+                    Status::AtomSaved {
+                        atom_id,
+                        name: &name,
+                    }
+                    .text(self.lang),
+                ));
             }
             ContextMenuAction::SaveResidueAsNamedSelection {
                 chain_id,
@@ -1241,9 +1301,14 @@ impl Yui {
                 };
                 let name = generate_unique_selection_name(&self.state.named_selections);
                 self.state.named_selections.insert(name.clone(), selector);
-                self.status_message = Some(StatusMessage::info(format!(
-                    "Saved residue {residue_id} in chain {chain_id} as named selection '{name}'"
-                )));
+                self.status_message = Some(StatusMessage::info(
+                    Status::ResidueSaved {
+                        residue_id,
+                        chain_id: &chain_id,
+                        name: &name,
+                    }
+                    .text(self.lang),
+                ));
             }
             ContextMenuAction::Close => {
                 self.context_menu = None;
@@ -1266,10 +1331,14 @@ impl Yui {
                 self.tree_context_menu = None;
                 self.rep_context_menu = None;
                 self.select_by_selector(&selector);
-                self.status_message = Some(StatusMessage::info(format!(
-                    "Selected {label} from Structure Tree ({} atom(s))",
-                    self.selection.len()
-                )));
+                let label = crate::i18n::tree_node_name(self.lang, &key, &label);
+                self.status_message = Some(StatusMessage::info(
+                    Status::SelectedFromTree {
+                        label: &label,
+                        atoms: self.selection.len(),
+                    }
+                    .text(self.lang),
+                ));
             }
             StructureTreeAction::OpenContextMenu { target } => {
                 self.context_menu = None;
@@ -1282,10 +1351,12 @@ impl Yui {
                 self.tree_context_menu = Some((pos, target));
             }
             StructureTreeAction::SelectModel(model) => {
-                let label = model.as_deref().unwrap_or("All");
-                self.status_message = Some(StatusMessage::info(format!(
-                    "Switched display to model '{label}'"
-                )));
+                self.status_message = Some(StatusMessage::info(
+                    Status::SwitchedModel {
+                        model: model.as_deref(),
+                    }
+                    .text(self.lang),
+                ));
                 self.state.active_model = model;
             }
         }
@@ -1293,16 +1364,20 @@ impl Yui {
 
     fn handle_tree_context_menu_action(&mut self, action: TreeContextMenuAction) {
         if let Some((_pos, target)) = self.tree_context_menu.clone() {
+            // 状態の表示に出す名前（`target.label` はアクションに使う英語の名前）
+            let name_shown = crate::i18n::tree_node_name(self.lang, &target.key, &target.label);
             match action {
                 TreeContextMenuAction::Select => {
                     self.tree_context_menu = None;
                     self.structure_tree.select(Some(target.key.clone()));
                     self.select_by_selector(&target.selector);
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Selected {} from Structure Tree ({} atom(s))",
-                        target.label,
-                        self.selection.len()
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::SelectedFromTree {
+                            label: &name_shown,
+                            atoms: self.selection.len(),
+                        }
+                        .text(self.lang),
+                    ));
                 }
                 TreeContextMenuAction::Hide => {
                     self.tree_context_menu = None;
@@ -1324,8 +1399,9 @@ impl Yui {
                     } else {
                         self.state.representations.push(rep);
                     }
-                    self.status_message =
-                        Some(StatusMessage::info(format!("Hidden {}", target.label)));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::Hidden { label: &name_shown }.text(self.lang),
+                    ));
                 }
                 TreeContextMenuAction::ShowAs(kind) => {
                     self.tree_context_menu = None;
@@ -1342,10 +1418,13 @@ impl Yui {
                     } else {
                         self.state.representations.push(rep);
                     }
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Changed representation of {} to {kind:?}",
-                        target.label
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::RepresentationChanged {
+                            label: &name_shown,
+                            kind,
+                        }
+                        .text(self.lang),
+                    ));
                 }
                 TreeContextMenuAction::ColorBy(scheme) => {
                     self.tree_context_menu = None;
@@ -1366,10 +1445,9 @@ impl Yui {
                     } else {
                         self.state.representations.push(rep);
                     }
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Changed color scheme of {}",
-                        target.label
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::ColorSchemeChanged { label: &name_shown }.text(self.lang),
+                    ));
                 }
                 TreeContextMenuAction::SaveAsNamedSelection => {
                     self.tree_context_menu = None;
@@ -1377,10 +1455,13 @@ impl Yui {
                     self.state
                         .named_selections
                         .insert(name.clone(), target.selector);
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Saved {} as named selection '{name}'",
-                        target.label
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::SavedAsNamedSelection {
+                            label: &name_shown,
+                            name: &name,
+                        }
+                        .text(self.lang),
+                    ));
                 }
                 TreeContextMenuAction::Close => {
                     self.tree_context_menu = None;
@@ -1410,8 +1491,9 @@ impl Yui {
                     ColorScheme::Element,
                 );
                 self.state.representations.push(rep);
-                self.status_message =
-                    Some(StatusMessage::info("Added new representation".to_string()));
+                self.status_message = Some(StatusMessage::info(
+                    Status::RepresentationAdded.text(self.lang),
+                ));
             }
             RepresentationAction::ToggleVisibility(index) => {
                 self.context_menu = None;
@@ -1419,10 +1501,13 @@ impl Yui {
                 self.rep_context_menu = None;
                 if let Some(rep) = self.state.representations.get_mut(index) {
                     rep.visible = !rep.visible;
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Toggled visibility of {} to {}",
-                        rep.id, rep.visible
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::VisibilityToggled {
+                            id: &rep.id,
+                            visible: rep.visible,
+                        }
+                        .text(self.lang),
+                    ));
                 }
             }
             RepresentationAction::ChangeKind { index, kind } => {
@@ -1431,10 +1516,9 @@ impl Yui {
                 self.rep_context_menu = None;
                 if let Some(rep) = self.state.representations.get_mut(index) {
                     rep.kind = kind;
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Changed representation kind of {} to {kind:?}",
-                        rep.id
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::RepresentationKindChanged { id: &rep.id, kind }.text(self.lang),
+                    ));
                 }
             }
             RepresentationAction::ToggleInteractionKind { index, kind } => {
@@ -1446,10 +1530,9 @@ impl Yui {
                         &rep.interaction_kinds,
                         kind,
                     );
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Updated interaction filters for {}",
-                        rep.id
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::InteractionFiltersUpdated { id: &rep.id }.text(self.lang),
+                    ));
                 }
             }
             RepresentationAction::ChangeColor { index, color } => {
@@ -1458,10 +1541,9 @@ impl Yui {
                 self.rep_context_menu = None;
                 if let Some(rep) = self.state.representations.get_mut(index) {
                     rep.color = color;
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Changed color scheme of {}",
-                        rep.id
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::ColorSchemeChanged { label: &rep.id }.text(self.lang),
+                    ));
                 }
             }
             RepresentationAction::ChangeOpacity { index, opacity } => {
@@ -1478,10 +1560,9 @@ impl Yui {
                 self.rep_context_menu = None;
                 if index < self.state.representations.len() {
                     let removed = self.state.representations.remove(index);
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Deleted representation {}",
-                        removed.id
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::RepresentationDeleted { id: &removed.id }.text(self.lang),
+                    ));
                 }
             }
             RepresentationAction::OpenContextMenu {
@@ -1514,40 +1595,40 @@ impl Yui {
                 self.rep_context_menu = None;
                 if let Some(rep) = self.state.representations.get_mut(index) {
                     rep.visible = !rep.visible;
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Toggled visibility of {} to {}",
-                        rep.id, rep.visible
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::VisibilityToggled {
+                            id: &rep.id,
+                            visible: rep.visible,
+                        }
+                        .text(self.lang),
+                    ));
                 }
             }
             RepContextMenuAction::ShowAs { index, kind } => {
                 self.rep_context_menu = None;
                 if let Some(rep) = self.state.representations.get_mut(index) {
                     rep.kind = kind;
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Changed representation kind of {} to {kind:?}",
-                        rep.id
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::RepresentationKindChanged { id: &rep.id, kind }.text(self.lang),
+                    ));
                 }
             }
             RepContextMenuAction::ColorBy { index, scheme } => {
                 self.rep_context_menu = None;
                 if let Some(rep) = self.state.representations.get_mut(index) {
                     rep.color = scheme;
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Changed color scheme of {}",
-                        rep.id
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::ColorSchemeChanged { label: &rep.id }.text(self.lang),
+                    ));
                 }
             }
             RepContextMenuAction::Delete(index) => {
                 self.rep_context_menu = None;
                 if index < self.state.representations.len() {
                     let removed = self.state.representations.remove(index);
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Deleted representation {}",
-                        removed.id
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::RepresentationDeleted { id: &removed.id }.text(self.lang),
+                    ));
                 }
             }
             RepContextMenuAction::Close => {
@@ -1573,14 +1654,14 @@ impl Yui {
                     let trimmed = new_name.trim();
                     if trimmed.is_empty() {
                         self.status_message = Some(StatusMessage::warning(
-                            "Selection name cannot be empty".to_string(),
+                            Status::SelectionNameEmpty.text(self.lang),
                         ));
                     } else if trimmed == old_name {
                         // 名前変更なし
                     } else if self.state.named_selections.contains_key(trimmed) {
-                        self.status_message = Some(StatusMessage::warning(format!(
-                            "Selection '{trimmed}' already exists"
-                        )));
+                        self.status_message = Some(StatusMessage::warning(
+                            Status::SelectionExists { name: trimmed }.text(self.lang),
+                        ));
                     } else if let Some(selector) = self.state.named_selections.remove(&old_name) {
                         self.state
                             .named_selections
@@ -1597,9 +1678,13 @@ impl Yui {
                         {
                             rep.id = new_rep_id;
                         }
-                        self.status_message = Some(StatusMessage::info(format!(
-                            "Renamed '{old_name}' to '{trimmed}'"
-                        )));
+                        self.status_message = Some(StatusMessage::info(
+                            Status::SelectionRenamed {
+                                old: &old_name,
+                                new: trimmed,
+                            }
+                            .text(self.lang),
+                        ));
                     }
                 }
             }
@@ -1616,9 +1701,9 @@ impl Yui {
                     // 指摘3: 削除時にハイライトRepresentationのゴーストを解消
                     let rep_id = format!("named_sel_{name}");
                     self.state.representations.retain(|r| r.id != rep_id);
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Deleted named selection '{name}'"
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::NamedSelectionDeleted { name: &name }.text(self.lang),
+                    ));
                 }
             }
             NamedSelectionAction::Apply(name) => {
@@ -1640,9 +1725,9 @@ impl Yui {
                     } else {
                         self.state.representations.push(rep);
                     }
-                    self.status_message = Some(StatusMessage::info(format!(
-                        "Applied named selection '{name}' as representation"
-                    )));
+                    self.status_message = Some(StatusMessage::info(
+                        Status::NamedSelectionApplied { name: &name }.text(self.lang),
+                    ));
                 }
             }
         }

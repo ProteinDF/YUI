@@ -10,6 +10,7 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::canvas::{CanvasAction, CanvasOptions, dialog_label_width};
+use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, tr};
 
 use crate::viewport::scene::style_layers;
@@ -233,9 +234,9 @@ pub(crate) fn render_view_svg(
     surfaces: &crate::surface_render::SurfaceBatches,
     camera: &CameraState,
     size: (u32, u32),
-) -> Result<String, String> {
+) -> Result<String, UiError> {
     if size.0 == 0 || size.1 == 0 {
-        return Err("The view has no size.".to_string());
+        return Err(UiError::ViewNoSize);
     }
     let aspect = size.0 as f32 / size.1 as f32;
     let m = crate::viewport::camera::view_proj_matrix(camera, aspect);
@@ -248,6 +249,7 @@ pub(crate) fn render_view_svg(
     let mut scene = build_scene(state, model_atom_ranges, resolved_interactions, surfaces);
     scene.eye = camera.eye;
     yui_core::render_svg(&scene, view_proj, size.0 as f32, size.1 as f32)
+        .map_err(|e| UiError::External(e.to_string()))
 }
 
 /// 保存ダイアログを開いて、SVG を書き出す。キャンセルは `Ok(None)`。
@@ -272,7 +274,7 @@ pub async fn save_svg_file(
     handle
         .write(svg.as_bytes())
         .await
-        .map_err(|e| format!("Failed to write SVG file: {e}"))?;
+        .map_err(|e| UiError::WriteSvgFile(e.to_string()).text(lang))?;
     Ok(Some((file_name, path)))
 }
 

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::context_menu::{ContextMenuAction, ContextMenuTarget};
 use crate::file_open_dispatch::FileOpenHandler;
+use crate::i18n::error::UiError;
+use crate::i18n::status::FetchError;
 use crate::log_viewer;
 use crate::menu_bar::MenuAction;
 use crate::named_selections::NamedSelectionAction;
@@ -116,7 +118,7 @@ impl<'de> Deserialize<'de> for PaneKind {
 pub enum Message {
     PaneResized(pane_grid::ResizeEvent),
     PaneDragged(pane_grid::DragEvent),
-    InitialStateFetched(Result<AppState, String>),
+    InitialStateFetched(Result<AppState, FetchError>),
     CollabConnected,
     CollabDisconnected,
     CollabDeltaReceived(AppStateDelta),
@@ -251,7 +253,7 @@ pub enum Message {
     /// View → Camera → "Play Motion...": 動きのファイルを選ぶ
     PlayMotion,
     /// 選んだ動きのファイル（名前と本文）。選ぶのを取り消したときは `Ok(None)`
-    PlayMotionOpened(Result<Option<(String, String)>, String>),
+    PlayMotionOpened(Result<Option<(String, String)>, UiError>),
     /// 再生の操作（操作のバー、メニュー、キーボード）
     PlaybackControl(crate::playback::PlaybackAction),
     /// 再生中のタイマー（時刻は、受け取った側で `Instant::now()` を読む。WASM のタイマーは、別の型の時刻を返すため）
@@ -291,7 +293,7 @@ pub enum Message {
     /// アニメーションの書き出し（ネイティブ版のみ）
     MovieDialog(crate::movie_export::MovieDialogAction),
     /// 動きのファイルを選んだ（ファイル名と中身。キャンセルは `None`）
-    MovieMotionOpened(Result<Option<(String, String)>, String>),
+    MovieMotionOpened(Result<Option<(String, String)>, UiError>),
     #[cfg(not(target_arch = "wasm32"))]
     MovieFolderChosen(Result<Option<std::path::PathBuf>, String>),
     MovieRendererReady(Result<crate::movie_export::SharedRenderer, String>),

@@ -12,6 +12,7 @@ use iced::{Element, Fill, Size, Task};
 use serde::{Deserialize, Serialize};
 
 use crate::fonts;
+use crate::i18n::error::UiError;
 use crate::i18n::{self, Lang, Msg, tr};
 
 /// エディタにスクロールバーを出すか（設定の `editor.scrollbar`。起動時に 1 回だけ決める）
@@ -343,12 +344,14 @@ pub enum EditorMessage {
     SaveCompleted(DocumentId, Result<(String, Option<PathBuf>), String>),
 }
 
-/// 保存のダイアログがキャンセルされたときの `Err` の文
+/// 保存のダイアログがキャンセルされたときの `Err` の文。呼び出し側が比べるので、言語で変えない（画面には出さない）
 pub const SAVE_CANCELED: &str = "Save canceled";
 
 /// ファイル選択ダイアログを開き、内容を読み込む非同期関数。
 /// ユーザーによるキャンセルは`Ok(None)`、UTF-8として解釈できない場合は`Err`を返す。
-pub async fn open_file_dialog() -> Result<Option<(String, Option<PathBuf>, String)>, String> {
+pub async fn open_file_dialog(
+    lang: Lang,
+) -> Result<Option<(String, Option<PathBuf>, String)>, String> {
     let Some(handle) = rfd::AsyncFileDialog::new().pick_file().await else {
         return Ok(None);
     };
@@ -360,8 +363,12 @@ pub async fn open_file_dialog() -> Result<Option<(String, Option<PathBuf>, Strin
     let path = None;
 
     let bytes = handle.read().await;
-    let content = String::from_utf8(bytes)
-        .map_err(|_| format!("'{file_name}' is not a valid UTF-8 text file"))?;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        UiError::NotUtf8TextFile {
+            name: file_name.clone(),
+        }
+        .text(lang)
+    })?;
 
     Ok(Some((file_name, path, content)))
 }
@@ -372,6 +379,7 @@ pub async fn save_file(
     current_path: Option<PathBuf>,
     suggested_name: Option<String>,
     text_content: String,
+    lang: Lang,
 ) -> Result<(String, Option<PathBuf>), String> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(path) = current_path {
@@ -383,17 +391,18 @@ pub async fn save_file(
                     .unwrap_or_else(|| "untitled".to_string());
                 return Ok((name, Some(path)));
             }
-            Err(e) => return Err(format!("Failed to save file: {e}")),
+            Err(e) => return Err(UiError::SaveFile(e.to_string()).text(lang)),
         }
     }
 
-    save_file_as(suggested_name, text_content).await
+    save_file_as(suggested_name, text_content, lang).await
 }
 
 /// 「名前を付けて保存」ダイアログを開き、保存する非同期関数
 pub async fn save_file_as(
     suggested_name: Option<String>,
     text_content: String,
+    lang: Lang,
 ) -> Result<(String, Option<PathBuf>), String> {
     let mut dialog = rfd::AsyncFileDialog::new();
     if let Some(ref name) = suggested_name {
@@ -413,7 +422,7 @@ pub async fn save_file_as(
     let path = None;
 
     if let Err(e) = handle.write(text_content.as_bytes()).await {
-        return Err(format!("Failed to write file: {e}"));
+        return Err(UiError::WriteFile(e.to_string()).text(lang));
     }
 
     Ok((file_name, path))

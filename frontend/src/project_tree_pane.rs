@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Element, Fill, Length, Task};
 
+use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, tr};
 use crate::state_sync::derive_http_fs_list_url;
 
@@ -45,7 +46,8 @@ pub struct ProjectTreePaneState {
     pub nodes: HashMap<String, ProjectTreeNode>,
     pub expanded: BTreeSet<String>,
     pub selected_path: Option<String>,
-    pub error_message: Option<String>,
+    /// 種類で持ち、描画のたびに訳す
+    pub error_message: Option<UiError>,
     #[cfg(not(target_arch = "wasm32"))]
     pub local_root: Option<PathBuf>,
     pub base_url: Option<String>,
@@ -72,13 +74,13 @@ pub enum ProjectTreePaneMessage {
     /// 「Refresh」ボタン押下
     RefreshPressed,
     /// ルートディレクトリ一覧の初期取得完了
-    InitLoaded(Result<Vec<FsEntryItem>, String>),
+    InitLoaded(Result<Vec<FsEntryItem>, UiError>),
     /// ディレクトリノードの展開・折りたたみ切り替え
     ToggleExpanded(String),
     /// バックエンド経由の子階層読み込み完了
     ChildrenLoaded {
         path: String,
-        result: Result<Vec<FsEntryItem>, String>,
+        result: Result<Vec<FsEntryItem>, UiError>,
     },
     /// ファイル選択イベント
     FileSelected(String),
@@ -93,27 +95,27 @@ pub enum ProjectTreePaneMessage {
     #[cfg(not(target_arch = "wasm32"))]
     LocalChildrenLoaded {
         path: String,
-        result: Result<Vec<FsEntryItem>, String>,
+        result: Result<Vec<FsEntryItem>, UiError>,
     },
 }
 
 /// バックエンドの `/api/fs/list` からディレクトリ一覧を取得する非同期関数
-pub async fn fetch_backend_fs_list(url: String) -> Result<Vec<FsEntryItem>, String> {
+pub async fn fetch_backend_fs_list(url: String) -> Result<Vec<FsEntryItem>, UiError> {
     let resp = crate::backend_auth::get(&url)
         .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| UiError::HttpRequest(e.to_string()))?;
 
     if !resp.status().is_success() {
-        return Err(format!("HTTP status error: {}", resp.status()));
+        return Err(UiError::HttpStatus(resp.status().to_string()));
     }
 
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("Failed to read response body: {e}"))?;
+        .map_err(|e| UiError::ResponseBody(e.to_string()))?;
 
     let entries = serde_json::from_slice::<Vec<FsEntryItem>>(&bytes)
-        .map_err(|e| format!("Failed to parse JSON: {e}"))?;
+        .map_err(|e| UiError::ParseJson(e.to_string()))?;
 
     Ok(entries)
 }
@@ -127,10 +129,10 @@ pub async fn pick_folder_dialog() -> Option<PathBuf> {
 
 /// ローカルディレクトリを1階層のみ非同期列挙（ネイティブ限定）
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn read_local_dir(full_path: PathBuf) -> Result<Vec<FsEntryItem>, String> {
+pub async fn read_local_dir(full_path: PathBuf) -> Result<Vec<FsEntryItem>, UiError> {
     let mut read_dir = tokio::fs::read_dir(&full_path)
         .await
-        .map_err(|e| format!("Failed to open directory: {e}"))?;
+        .map_err(|e| UiError::OpenDirectory(e.to_string()))?;
 
     let mut entries = Vec::new();
     while let Ok(Some(entry)) = read_dir.next_entry().await {
@@ -212,7 +214,7 @@ impl ProjectTreePaneState {
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.mode = TreeMode::Unavailable;
-                    self.error_message = Some(format!("Backend unreachable: {err}"));
+                    self.error_message = Some(UiError::BackendUnreachable(Box::new(err)));
                     Task::none()
                 }
             }
@@ -270,7 +272,10 @@ impl ProjectTreePaneState {
                         self.populate_children(&path, entries);
                     }
                     Err(err) => {
-                        self.error_message = Some(format!("Failed to load '{path}': {err}"));
+                        self.error_message = Some(UiError::LoadFolder {
+                            path,
+                            error: Box::new(err),
+                        });
                     }
                 }
                 Task::none()
@@ -321,7 +326,10 @@ impl ProjectTreePaneState {
                         self.populate_children(&path, entries);
                     }
                     Err(err) => {
-                        self.error_message = Some(format!("Failed to load local '{path}': {err}"));
+                        self.error_message = Some(UiError::LoadLocalFolder {
+                            path,
+                            error: Box::new(err),
+                        });
                     }
                 }
                 Task::none()
@@ -452,7 +460,7 @@ impl ProjectTreePaneState {
         // 左のペインが細いときは、ボタンを次の行へ送る
         let mut main_col = column![container(toolbar.wrap()).padding(4).width(Fill)];
         if let Some(ref err) = self.error_message {
-            main_col = main_col.push(container(text(err).size(11)).padding([0, 4]));
+            main_col = main_col.push(container(text(err.text(lang)).size(11)).padding([0, 4]));
         }
         main_col = main_col.push(content_elem);
 
@@ -613,7 +621,7 @@ mod tests {
     fn test_init_loaded_failure_fallback() {
         let mut state = ProjectTreePaneState::default();
         let _ = state.update(ProjectTreePaneMessage::InitLoaded(Err(
-            "Connection refused".to_string(),
+            "Connection refused".into(),
         )));
 
         // 単独起動（ネイティブ）はエラーにしない。ブラウザではバックエンドが必須なので出す。

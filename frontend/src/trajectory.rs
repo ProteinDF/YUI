@@ -4,6 +4,9 @@ use std::sync::Arc;
 
 use yui_core::xyz_trajectory::XyzTrajectory;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::i18n::error::UiError;
+
 /// 開いている軌跡と、その再生の状態（利用者ごと。保存しない）
 #[derive(Debug, Clone)]
 pub struct LoadedTrajectory {
@@ -21,16 +24,18 @@ pub struct LoadedTrajectory {
 pub async fn open_from_bytes(
     name: String,
     bytes: Vec<u8>,
+    lang: crate::i18n::Lang,
 ) -> Result<Option<Arc<XyzTrajectory>>, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         tokio::task::spawn_blocking(move || XyzTrajectory::from_bytes(name, bytes))
             .await
-            .map_err(|e| format!("The trajectory could not be read: {e}"))?
+            .map_err(|e| UiError::TrajectoryRead(e.to_string()).text(lang))?
             .map(|t| Some(Arc::new(t)))
     }
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = lang;
         XyzTrajectory::from_bytes(name, bytes).map(|t| Some(Arc::new(t)))
     }
 }
@@ -56,7 +61,7 @@ pub async fn open_trajectory_dialog(
         let path = handle.path().to_path_buf();
         tokio::task::spawn_blocking(move || XyzTrajectory::from_file(&path))
             .await
-            .map_err(|e| format!("The trajectory could not be read: {e}"))?
+            .map_err(|e| UiError::TrajectoryRead(e.to_string()).text(lang))?
             .map(|t| Some(Arc::new(t)))
     }
     #[cfg(target_arch = "wasm32")]

@@ -10,6 +10,8 @@
 
 use std::sync::Mutex;
 
+use crate::i18n::error::UiError;
+
 /// 起動時に決めた秘密（実行中、変わらない）
 static TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
@@ -139,7 +141,7 @@ pub async fn send_text(
     method: reqwest::Method,
     url: &str,
     json_body: Option<String>,
-) -> Result<String, String> {
+) -> Result<String, UiError> {
     let mut request = reqwest::Client::new().request(method, url);
     if let Some(auth) = bearer() {
         request = request.header(reqwest::header::AUTHORIZATION, auth);
@@ -152,13 +154,14 @@ pub async fn send_text(
     let response = request
         .send()
         .await
-        .map_err(|e| format!("cannot reach the backend: {e}"))?;
+        .map_err(|e| UiError::CannotReachBackend(e.to_string()))?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if status.is_success() {
         Ok(text)
     } else {
-        Err(describe_failure(status, &text))
+        // `backend` の応答の状態と本文は、訳さない
+        Err(UiError::External(describe_failure(status, &text)))
     }
 }
 

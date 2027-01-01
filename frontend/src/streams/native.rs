@@ -1,4 +1,5 @@
 use crate::Message;
+use crate::i18n::error::UiError;
 use crate::log_viewer;
 use crate::terminal_pane;
 
@@ -171,8 +172,8 @@ async fn stream_local_log_file(
         }
         Err(e) => {
             let _ = output
-                .send(log_viewer::LogViewerMessage::StreamMessageReceived(
-                    log_viewer::LogStreamMessage::Error(format!("Failed to open file: {e}")),
+                .send(log_viewer::LogViewerMessage::StreamFailed(
+                    UiError::OpenLogFile(e.to_string()),
                 ))
                 .await;
             return;
@@ -227,10 +228,8 @@ fn connect_log_stream(
 
             let Ok((ws_stream, _)) = connect_authenticated(&url).await else {
                 let _ = output
-                    .send(log_viewer::LogViewerMessage::StreamMessageReceived(
-                        log_viewer::LogStreamMessage::Error(format!(
-                            "Failed to connect to log stream at {url}"
-                        )),
+                    .send(log_viewer::LogViewerMessage::StreamFailed(
+                        UiError::LogStreamConnect(url.clone()),
                     ))
                     .await;
                 let _ = output
@@ -291,9 +290,9 @@ fn connect_terminal_stream(
 
             let Ok((ws_stream, _)) = connect_authenticated(&url).await else {
                 let _ = output
-                    .send(terminal_pane::TerminalPaneMessage::Error(format!(
-                        "Failed to connect to terminal session at {url}"
-                    )))
+                    .send(terminal_pane::TerminalPaneMessage::Error(
+                        UiError::TerminalConnect(url.clone()),
+                    ))
                     .await;
                 let _ = output
                     .send(terminal_pane::TerminalPaneMessage::Disconnected)
@@ -393,9 +392,9 @@ fn connect_local_terminal(
                 Ok(session) => session,
                 Err(e) => {
                     let _ = output
-                        .send(terminal_pane::TerminalPaneMessage::Error(format!(
-                            "Failed to start the local shell: {e}"
-                        )))
+                        .send(terminal_pane::TerminalPaneMessage::Error(
+                            UiError::LocalShell(e.to_string()),
+                        ))
                         .await;
                     let _ = output
                         .send(terminal_pane::TerminalPaneMessage::Disconnected)

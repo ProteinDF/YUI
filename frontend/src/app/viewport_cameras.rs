@@ -9,6 +9,7 @@ use yui_core::state::CameraState;
 
 use super::Yui;
 use crate::camera_anim::CameraAnimation;
+use crate::i18n::status::Status;
 use crate::menu_bar::default_camera_state;
 use crate::pane_view::has_second_viewport;
 use crate::status_bar::StatusMessage;
@@ -101,11 +102,12 @@ impl Yui {
         if self.camera_link {
             self.secondary_camera = Some(self.state.camera.clone());
         }
-        self.status_message = Some(StatusMessage::info(if self.camera_link {
-            "Viewport cameras are linked.".to_string()
-        } else {
-            "Viewport cameras are unlinked.".to_string()
-        }));
+        self.status_message = Some(StatusMessage::info(
+            Status::CamerasLinked {
+                linked: self.camera_link,
+            }
+            .text(self.lang),
+        ));
     }
 
     /// 2つ目の分子図を表示するとき（分割をオンにしたとき）、まだ視点がなければ1つ目をコピーする。

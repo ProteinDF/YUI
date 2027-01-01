@@ -9,6 +9,7 @@ use iced::Task;
 use yui_core::xyz_trajectory::XyzTrajectory;
 
 use super::{Message, Yui};
+use crate::i18n::status::Status;
 use crate::status_bar::StatusMessage;
 use crate::trajectory::LoadedTrajectory;
 
@@ -22,26 +23,28 @@ impl Yui {
             Ok(Some(traj)) => traj,
             Ok(None) => return Task::none(),
             Err(e) => {
-                self.status_message = Some(StatusMessage::error(format!(
-                    "Failed to open the trajectory: {e}"
-                )));
+                self.status_message = Some(StatusMessage::error(
+                    Status::TrajectoryOpenFailed { error: &e }.text(self.lang),
+                ));
                 return Task::none();
             }
         };
         if self.state.atom_group.is_none() {
             self.status_message = Some(StatusMessage::warning(
-                "Open a structure first: a trajectory is opened for the structure that is shown"
-                    .to_string(),
+                Status::TrajectoryNeedsStructure.text(self.lang),
             ));
             return Task::none();
         }
         let atoms = self.state.molecule.atoms.len();
         if traj.num_atoms() != atoms {
-            self.status_message = Some(StatusMessage::error(format!(
-                "The trajectory '{}' has {} atoms, but the structure has {atoms}",
-                traj.name(),
-                traj.num_atoms()
-            )));
+            self.status_message = Some(StatusMessage::error(
+                Status::TrajectoryAtomMismatch {
+                    file: traj.name(),
+                    atoms: traj.num_atoms(),
+                    structure_atoms: atoms,
+                }
+                .text(self.lang),
+            ));
             return Task::none();
         }
 
@@ -66,14 +69,23 @@ impl Yui {
         if let Err(e) = self.apply_trajectory_frame(0) {
             self.trajectory = None;
             self.restore_original_positions();
-            self.status_message = Some(StatusMessage::error(format!(
-                "Failed to read the first frame of '{name}': {e}"
-            )));
+            self.status_message = Some(StatusMessage::error(
+                Status::TrajectoryFirstFrameFailed {
+                    file: &name,
+                    error: &e,
+                }
+                .text(self.lang),
+            ));
             return Task::none();
         }
-        self.status_message = Some(StatusMessage::info(format!(
-            "Loaded trajectory '{name}': {frames} frames, {atoms} atoms"
-        )));
+        self.status_message = Some(StatusMessage::info(
+            Status::LoadedTrajectory {
+                file: &name,
+                frames,
+                atoms,
+            }
+            .text(self.lang),
+        ));
         self.trigger_surface_rebuild()
     }
 
@@ -85,7 +97,9 @@ impl Yui {
         self.reset_playback();
         self.restore_original_positions();
         self.trajectory = None;
-        self.status_message = Some(StatusMessage::info("Closed the trajectory".to_string()));
+        self.status_message = Some(StatusMessage::info(
+            Status::ClosedTrajectory.text(self.lang),
+        ));
         self.trigger_surface_rebuild()
     }
 
@@ -97,7 +111,7 @@ impl Yui {
     pub(super) fn apply_trajectory_frame(&mut self, frame: usize) -> Result<(), String> {
         let (traj, _) = match &self.trajectory {
             Some(t) => (t.traj.clone(), t.current),
-            None => return Err("No trajectory is open".to_string()),
+            None => return Err(Status::NoTrajectoryOpen.text(self.lang)),
         };
         let data = traj.read_frame(frame)?;
         self.set_atom_positions(&data.positions)?;
@@ -110,11 +124,12 @@ impl Yui {
 
     /// 原子の座標を、構造の木と平坦化キャッシュの両方で差し替える
     fn set_atom_positions(&mut self, positions: &[[f32; 3]]) -> Result<(), String> {
+        let lang = self.lang;
         let ag = self
             .state
             .atom_group
             .as_mut()
-            .ok_or_else(|| "No structure is loaded".to_string())?;
+            .ok_or_else(|| Status::NoStructureLoaded.text(lang))?;
         yui_core::atom_group::set_flat_positions(ag.as_inner_mut(), positions)?;
         for (atom, p) in self.state.molecule.atoms.iter_mut().zip(positions) {
             atom.position = *p;

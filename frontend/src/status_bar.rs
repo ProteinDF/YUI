@@ -7,6 +7,8 @@
 //! 表示中のモデル、分子表面の生成中表示、協調編集の接続状態を1行で表示する。
 //! 表示内容の組み立て（`build_status_bar_fields`）は純粋関数とし、描画（`view_status_bar`）と分ける。
 
+use crate::i18n::status::Status;
+use crate::i18n::{Lang, Msg, playback_all_models_label, tr};
 use crate::ui_style::palette;
 use iced::widget::{Space, container, row, text};
 use iced::{Alignment, Color, Element, Length};
@@ -112,6 +114,8 @@ impl ConnectionStatus {
 /// ステータスバーに表示する内容を求めるための入力
 #[derive(Debug, Clone)]
 pub struct StatusBarInput<'a> {
+    /// 右側の欄の言語（メッセージは、作った時点の言語のまま）
+    pub lang: Lang,
     pub message: Option<&'a StatusMessage>,
     /// 構造が読み込まれていれば (原子数, 結合数)
     pub structure_counts: Option<(usize, usize)>,
@@ -157,29 +161,33 @@ pub fn build_status_bar_fields(input: &StatusBarInput<'_>) -> StatusBarFields {
     });
 
     let mut right = Vec::new();
+    let lang = input.lang;
+    // 再生中は、モデルや軌跡の欄にその旨を添える
+    let playing_label = |label: String| {
+        if input.playing {
+            Status::Playing { label: &label }.text(lang)
+        } else {
+            label
+        }
+    };
 
     if input.surface_generating {
         right.push(StatusField {
-            text: "Generating surface...".to_string(),
+            text: Status::GeneratingSurface.text(lang),
             color: text_muted(),
         });
     }
 
     if let Some((atoms, bonds)) = input.structure_counts {
         right.push(StatusField {
-            text: format!("{atoms} atoms, {bonds} bonds"),
+            text: Status::AtomBondCounts { atoms, bonds }.text(lang),
             color: text_normal(),
         });
 
         // 軌跡を開いているときは、今のフレームを示す
         if let Some(label) = input.trajectory_label {
-            let label = if input.playing {
-                format!("Playing {label}")
-            } else {
-                label.to_string()
-            };
             right.push(StatusField {
-                text: label,
+                text: playing_label(label.to_string()),
                 color: text_normal(),
             });
         }
@@ -191,15 +199,10 @@ pub fn build_status_bar_fields(input: &StatusBarInput<'_>) -> StatusBarFields {
                     Some(idx) => format!("{key} ({}/{total})", idx + 1),
                     None => format!("{key} (?/{total})"),
                 },
-                None => format!("All models ({total})"),
-            };
-            let label = if input.playing {
-                format!("Playing {label}")
-            } else {
-                label
+                None => playback_all_models_label(lang, total),
             };
             right.push(StatusField {
-                text: label,
+                text: playing_label(label),
                 color: text_normal(),
             });
         }
@@ -207,19 +210,19 @@ pub fn build_status_bar_fields(input: &StatusBarInput<'_>) -> StatusBarFields {
 
     let connection = match input.connection {
         ConnectionStatus::Standalone => StatusField {
-            text: "Local".to_string(),
+            text: tr(lang, Msg::LocalFolder).to_string(),
             color: text_muted(),
         },
         ConnectionStatus::Connecting => StatusField {
-            text: "Connecting...".to_string(),
+            text: tr(lang, Msg::Connecting).to_string(),
             color: text_warning(),
         },
         ConnectionStatus::Online => StatusField {
-            text: "Online".to_string(),
+            text: Status::Online.text(lang),
             color: text_online(),
         },
         ConnectionStatus::Offline(err) => StatusField {
-            text: format!("Offline: {err}"),
+            text: Status::Offline { error: err }.text(lang),
             color: text_error(),
         },
     };
@@ -228,23 +231,37 @@ pub fn build_status_bar_fields(input: &StatusBarInput<'_>) -> StatusBarFields {
     StatusBarFields { message, right }
 }
 
+/// ステータスバーの 1 つの欄の文字。折り返さない。
+fn single_line<'a, Message: 'a>(content: String, color: Color) -> Element<'a, Message> {
+    text(content)
+        .size(12)
+        .color(color)
+        .wrapping(text::Wrapping::None)
+        .into()
+}
+
 /// ステータスバーを描画する。
 pub fn view_status_bar<'a, Message: 'a>(fields: StatusBarFields) -> Element<'a, Message> {
-    let mut bar = row![].spacing(16).align_y(Alignment::Center);
+    // メッセージの欄は、右側の欄を置いた残りの幅だけを使い、収まらない分は切る
+    // （`Fill` の欄は、ほかの欄の後に大きさが決まるので、右側の欄と重ならない）
+    let message: Element<'a, Message> = match fields.message {
+        // 改行を含むエラーの文も、1 行にする
+        Some(msg) => single_line(msg.text.replace('\n', " "), msg.color),
+        None => Space::new().into(),
+    };
 
-    if let Some(msg) = fields.message {
-        bar = bar.push(text(msg.text).size(12).color(msg.color));
-    }
-
-    bar = bar.push(Space::new().width(Length::Fill));
+    let mut bar = row![container(message).width(Length::Fill).clip(true)]
+        .spacing(16)
+        .align_y(Alignment::Center);
 
     for field in fields.right {
-        bar = bar.push(text(field.text).size(12).color(field.color));
+        bar = bar.push(single_line(field.text, field.color));
     }
 
     container(bar)
         .width(Length::Fill)
         .height(Length::Fixed(STATUS_BAR_HEIGHT))
+        .clip(true)
         .padding([0, 10])
         .align_y(Alignment::Center)
         .style(|_theme| container::Style {
@@ -272,6 +289,7 @@ mod tests {
         connection: &'a ConnectionStatus,
     ) -> StatusBarInput<'a> {
         StatusBarInput {
+            lang: Lang::En,
             message,
             structure_counts,
             active_model,
@@ -345,6 +363,29 @@ mod tests {
         assert_eq!(f.right[0].text, "Generating surface...");
         let f = build_status_bar_fields(&input(None, Some((9, 8)), None, &[], false, &conn));
         assert!(f.right.iter().all(|x| x.text != "Generating surface..."));
+    }
+
+    #[test]
+    fn test_right_fields_follow_the_language() {
+        let conn = ConnectionStatus::Offline("timeout".to_string());
+        let keys = ["model_1", "model_2"];
+        // メッセージは、作った時点の言語のまま
+        let message = StatusMessage::info("Loaded structure");
+        let mut inp = input(Some(&message), Some((9, 8)), None, &keys, true, &conn);
+        inp.playing = true;
+        inp.lang = Lang::Ja;
+        let f = build_status_bar_fields(&inp);
+        assert_eq!(f.message.unwrap().text, "Loaded structure");
+        let texts: Vec<_> = f.right.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "分子表面を生成中...",
+                "9 原子、8 結合",
+                "再生中 すべてのモデル (2)",
+                "オフライン: timeout",
+            ]
+        );
     }
 
     #[test]

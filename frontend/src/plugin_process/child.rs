@@ -30,6 +30,7 @@ use serde_json::Value;
 use super::protocol::{
     self, ExecuteParams, InitializeParams, InitializeResult, LogParams, Message, RpcError,
 };
+use crate::i18n::error::PluginReason;
 use crate::plugins::append_log;
 
 /// コマンドが失敗した理由
@@ -37,19 +38,19 @@ use crate::plugins::append_log;
 pub enum CommandError {
     /// プラグインがエラー応答を返した、または、混んでいるか大きすぎて頼めなかった
     /// （そのコマンドだけの失敗。プロセスは使える）
-    Rejected(String),
+    Rejected(PluginReason),
     /// 通信が切れた、またはプロセスが終わった（そのプラグインは使えない）
-    Lost(String),
+    Lost(PluginReason),
 }
 
 impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.reason())
+        fmt::Display::fmt(self.reason(), f)
     }
 }
 
 impl CommandError {
-    pub fn reason(&self) -> &str {
+    pub fn reason(&self) -> &PluginReason {
         match self {
             CommandError::Rejected(reason) | CommandError::Lost(reason) => reason,
         }
@@ -78,7 +79,7 @@ const OUTBOX_LIMIT: usize = 64;
 const REQUEST_LIMIT: usize = 64;
 
 /// プロセスが終わった（または落ちた）あとに残った呼び出しの理由
-const EXITED: &str = "the plugin process exited";
+const EXITED: PluginReason = PluginReason::ProcessExited;
 /// `Drop` で、標準入力を閉じたあとに終了を待つ時間
 const DROP_GRACE: Duration = Duration::from_millis(500);
 
@@ -97,7 +98,7 @@ pub enum InitializeError {
     /// 答える前に、プロセスが終わった
     Exited,
     /// エラーを返した、または答えが読めなかった
-    Failed(String),
+    Failed(PluginReason),
 }
 
 /// 標準エラーの最後の行を、いくつ残すか（失敗の理由を知らせるため）
@@ -116,8 +117,8 @@ struct StderrTail {
 enum Failure {
     Rpc(RpcError),
     /// 送らなかった（混んでいる、大きすぎる）。プロセスは使える。
-    NotSent(String),
-    Lost(String),
+    NotSent(PluginReason),
+    Lost(PluginReason),
 }
 
 type Reply = Result<Value, Failure>;
@@ -229,10 +230,10 @@ impl Shared {
     }
 
     /// 答えを待っている要求を、すべて失敗にする
-    fn fail_all(&self, reason: &str) {
+    fn fail_all(&self, reason: PluginReason) {
         let rest: Vec<Pending> = lock(&self.pending).drain().map(|(_, p)| p).collect();
         for pending in rest {
-            pending(Err(Failure::Lost(reason.to_string())));
+            pending(Err(Failure::Lost(reason.clone())));
         }
     }
 }
@@ -254,12 +255,12 @@ pub struct ChildPlugin {
 }
 
 /// 名前つきのスレッドを始める（作れなければ理由を返す）
-fn start_thread(what: &str, run: impl FnOnce() + Send + 'static) -> Result<(), String> {
+fn start_thread(what: &str, run: impl FnOnce() + Send + 'static) -> Result<(), PluginReason> {
     thread::Builder::new()
         .name(format!("plugin-{what}"))
         .spawn(run)
         .map(|_| ())
-        .map_err(|e| format!("cannot start a thread for the plugin ({e})"))
+        .map_err(|e| PluginReason::CannotStartThread(e.to_string()))
 }
 
 /// `command` の先頭（プログラム）を決める。ディレクトリを含む相対パスは、プラグインのフォルダーから
@@ -283,10 +284,8 @@ impl ChildPlugin {
         dir: &Path,
         log: &Path,
         api: Arc<dyn ApiHandler>,
-    ) -> Result<Self, String> {
-        let program = argv
-            .first()
-            .ok_or_else(|| "the command is empty".to_string())?;
+    ) -> Result<Self, PluginReason> {
+        let program = argv.first().ok_or(PluginReason::EmptyCommand)?;
         let mut child = Command::new(resolve_program(dir, program))
             .args(&argv[1..])
             .current_dir(dir)
@@ -294,7 +293,10 @@ impl ChildPlugin {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("cannot start '{program}' ({e})"))?;
+            .map_err(|e| PluginReason::CannotStart {
+                program: program.clone(),
+                error: e.to_string(),
+            })?;
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
@@ -381,15 +383,15 @@ impl ChildPlugin {
     /// 送れなかったとき、プロセスが終わっていたときは、失敗がすぐ渡る。書き終えるのは待たない。
     fn request(&self, method: &str, params: Value, on_reply: impl FnOnce(Reply) + Send + 'static) {
         if !self.is_alive() {
-            on_reply(Err(Failure::Lost(EXITED.into())));
+            on_reply(Err(Failure::Lost(EXITED)));
             return;
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let line = match protocol::encode(&Message::request(id, method, params)) {
             Ok(line) => line,
             Err(e) => {
-                on_reply(Err(Failure::NotSent(format!(
-                    "cannot send the request ({e})"
+                on_reply(Err(Failure::NotSent(PluginReason::CannotSendRequest(
+                    e.to_string(),
                 ))));
                 return;
             }
@@ -397,35 +399,30 @@ impl ChildPlugin {
         lock(&self.shared.pending).insert(id, Box::new(on_reply));
         // 登録の間に読み取りが終わっていたら、誰も答えを届けない。その場で失敗にする。
         if !self.is_alive() {
-            self.shared.fail(id, Failure::Lost(EXITED.into()));
+            self.shared.fail(id, Failure::Lost(EXITED));
             return;
         }
         let request = Some(id);
         match self.shared.outbox.try_push(Outgoing { line, request }) {
             Ok(()) => {}
-            Err(PushError::Full) => self.shared.fail(
-                id,
-                Failure::NotSent(format!(
-                    "the plugin is busy ({OUTBOX_LIMIT} messages wait for it)"
-                )),
-            ),
-            Err(PushError::Closed) => self
+            Err(PushError::Full) => self
                 .shared
-                .fail(id, Failure::Lost("the plugin was stopped".into())),
+                .fail(id, Failure::NotSent(PluginReason::QueueFull(OUTBOX_LIMIT))),
+            Err(PushError::Closed) => self.shared.fail(id, Failure::Lost(PluginReason::Stopped)),
         }
     }
 
     /// 通知を送る（答えは来ない）
-    pub fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        let line =
-            protocol::encode(&Message::notification(method, params)).map_err(|e| e.to_string())?;
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), PluginReason> {
+        let line = protocol::encode(&Message::notification(method, params))
+            .map_err(|e| PluginReason::External(e.to_string()))?;
         let request = None;
         self.shared
             .outbox
             .try_push(Outgoing { line, request })
             .map_err(|e| match e {
-                PushError::Full => "the plugin is busy".to_string(),
-                PushError::Closed => "the plugin was stopped".to_string(),
+                PushError::Full => PluginReason::Busy,
+                PushError::Closed => PluginReason::Stopped,
             })
     }
 
@@ -437,16 +434,18 @@ impl ChildPlugin {
     ) -> Result<InitializeResult, InitializeError> {
         let (tx, rx) = mpsc::channel();
         let params = serde_json::to_value(params).map_err(|e| {
-            InitializeError::Failed(format!("cannot build the initialize request ({e})"))
+            InitializeError::Failed(PluginReason::CannotBuildInitialize(e.to_string()))
         })?;
         self.request("initialize", params, move |reply| {
             let _ = tx.send(reply);
         });
         match rx.recv_timeout(timeout) {
             Ok(Ok(value)) => serde_json::from_value(value).map_err(|e| {
-                InitializeError::Failed(format!("the answer to initialize is not valid ({e})"))
+                InitializeError::Failed(PluginReason::InvalidInitializeAnswer(e.to_string()))
             }),
-            Ok(Err(Failure::Rpc(error))) => Err(InitializeError::Failed(error.message)),
+            Ok(Err(Failure::Rpc(error))) => Err(InitializeError::Failed(PluginReason::External(
+                error.message,
+            ))),
             Ok(Err(Failure::NotSent(reason))) => Err(InitializeError::Failed(reason)),
             Ok(Err(Failure::Lost(_))) | Err(RecvTimeoutError::Disconnected) => {
                 Err(InitializeError::Exited)
@@ -474,7 +473,9 @@ impl ChildPlugin {
             let outcome = match reply {
                 Ok(Value::Null) => Ok(None),
                 Ok(value) => Ok(Some(value)),
-                Err(Failure::Rpc(error)) => Err(CommandError::Rejected(error.message)),
+                Err(Failure::Rpc(error)) => Err(CommandError::Rejected(PluginReason::External(
+                    error.message,
+                ))),
                 Err(Failure::NotSent(reason)) => Err(CommandError::Rejected(reason)),
                 Err(Failure::Lost(reason)) => Err(CommandError::Lost(reason)),
             };
@@ -509,7 +510,7 @@ impl ChildPlugin {
         }
         self.api.stopped();
         // 別のプロセスが標準出力を持ち続けると、読み取りは終わらない。`watch_exit` を待たずに、ここで失敗にする。
-        self.shared.fail_all("the plugin was stopped");
+        self.shared.fail_all(PluginReason::Stopped);
     }
 }
 
@@ -530,7 +531,7 @@ fn write_loop(mut stdin: ChildStdin, shared: &Shared) {
         let mut unsent = Some(item);
         while let Some(item) = unsent {
             if let Some(id) = item.request {
-                let reason = format!("cannot send the request ({e})");
+                let reason = PluginReason::CannotSendRequest(e.to_string());
                 shared.fail(id, Failure::Lost(reason));
             }
             unsent = shared.outbox.pop();
@@ -874,7 +875,9 @@ mod tests {
     }
 
     fn rejected(reason: &str) -> CommandOutcome {
-        Err(CommandError::Rejected(reason.to_string()))
+        Err(CommandError::Rejected(PluginReason::External(
+            reason.to_string(),
+        )))
     }
 
     #[test]
@@ -1402,7 +1405,7 @@ mod tests {
         let rx = plugin.invoke("plugin.test-plugin.exit", Value::Null, Value::Null);
         assert_eq!(
             rx.recv_timeout(SOON).expect("an answer"),
-            Err(CommandError::Lost(EXITED.into()))
+            Err(CommandError::Lost(EXITED))
         );
         assert!(!plugin.is_alive());
 

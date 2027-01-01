@@ -7,6 +7,7 @@ use iced::widget::{button, column, container, row, scrollable, text, text_input}
 use iced::{Element, Fill, Length};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::error::UiError;
 use crate::i18n::{self, Lang, Msg, tr};
 use crate::log_follow::LogFollow;
 
@@ -29,8 +30,13 @@ pub enum LogViewerMessage {
     FilterChanged(String),
     ToggleAutoScroll,
     ClearPressed,
-    Scrolled { offset_y: f32, max_y: f32 },
+    Scrolled {
+        offset_y: f32,
+        max_y: f32,
+    },
     StreamMessageReceived(LogStreamMessage),
+    /// この端末の側の失敗（ファイルを開けない、接続できない）
+    StreamFailed(UiError),
     ConnectionClosed,
 }
 
@@ -55,8 +61,8 @@ pub enum LogViewerStatus {
         path: String,
         lines: usize,
     },
-    /// エラー（本文は訳さない）
-    Error(String),
+    /// エラー。種類で持ち、表示するときに訳す（`backend` や OS の本文は訳さない）
+    Error(UiError),
     StreamClosed,
 }
 
@@ -71,8 +77,7 @@ impl LogViewerStatus {
             Self::WatchingMissing(path) => i18n::log_watching_missing_label(lang, path),
             Self::Waiting(path) => i18n::log_waiting_label(lang, path),
             Self::Buffered { path, lines } => i18n::log_buffered_label(lang, path, *lines),
-            // エラーは、前置きも含めて英語のまま
-            Self::Error(err) => format!("Error: {err}"),
+            Self::Error(err) => i18n::error_prefix_label(lang, &err.text(lang)),
             Self::StreamClosed => tr(lang, Msg::LogStreamClosed).to_string(),
         }
     }
@@ -254,9 +259,12 @@ impl LogViewerState {
                     }
                 }
                 LogStreamMessage::Error(err) => {
-                    self.status = LogViewerStatus::Error(err);
+                    self.status = LogViewerStatus::Error(UiError::External(err));
                 }
             },
+            LogViewerMessage::StreamFailed(error) => {
+                self.status = LogViewerStatus::Error(error);
+            }
             LogViewerMessage::ConnectionClosed => {
                 self.status = LogViewerStatus::StreamClosed;
             }
@@ -475,11 +483,17 @@ mod tests {
                 "Watching 'job.log' (1 lines in buffer)",
                 "'job.log' を監視中 (バッファーに 1 行)",
             ),
-            // エラーは、どちらの言語でも英語
+            // 受け取った本文は訳さず、前置きだけ訳す
             (
                 stream(LogStreamMessage::Error("boom".to_string())),
                 "Error: boom",
-                "Error: boom",
+                "エラー: boom",
+            ),
+            // YUI 自身の失敗は、本文も訳す
+            (
+                LogViewerMessage::StreamFailed(UiError::OpenLogFile("denied".to_string())),
+                "Error: Failed to open file: denied",
+                "エラー: ファイルを開けませんでした: denied",
             ),
             (
                 LogViewerMessage::ConnectionClosed,

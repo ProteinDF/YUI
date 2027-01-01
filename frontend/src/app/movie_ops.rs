@@ -13,6 +13,7 @@ use crate::zip_store::ZipEntry;
 use iced::Task;
 
 use super::{Message, Yui};
+use crate::i18n::status::Status;
 use crate::movie_export::{
     MovieDialogAction, MovieOptions, MovieSource, SharedRenderer, SurfaceWork, camera_for_frame,
     even_size, frame_file_name,
@@ -76,13 +77,13 @@ impl Yui {
     pub(super) fn open_movie_dialog(&mut self) {
         if !super::has_structure(&self.state) {
             self.status_message = Some(StatusMessage::warning(
-                "No structure loaded to export.".to_string(),
+                Status::NoStructureToExport.text(self.lang),
             ));
             return;
         }
         if self.movie.is_some() {
             self.status_message = Some(StatusMessage::warning(
-                "An animation is already being exported.".to_string(),
+                Status::AnimationAlreadyExporting.text(self.lang),
             ));
             return;
         }
@@ -113,24 +114,21 @@ impl Yui {
                 // 動きのファイルでは、枚数と 1 秒あたりの枚数をファイルが決める
                 let motion = if options.source == MovieSource::Motion {
                     let Some(m) = self.movie_motion.motion().cloned() else {
-                        self.status_message = Some(StatusMessage::error(
-                            "Export failed: choose a valid motion file first.".to_string(),
-                        ));
-                        return Task::none();
+                        let reason = Status::ChooseMotionFileFirst.text(self.lang);
+                        return self.movie_not_started(reason);
                     };
                     let frames = self.frame_count();
                     if m.max_frame() > frames {
-                        self.status_message = Some(StatusMessage::error(format!(
-                            "Export failed: the motion shows frame {}, but this structure has {frames}.",
-                            m.max_frame()
-                        )));
-                        return Task::none();
+                        let reason = Status::MotionFrameOutOfRange {
+                            frame: m.max_frame(),
+                            frames,
+                        }
+                        .text(self.lang);
+                        return self.movie_not_started(reason);
                     }
                     // `set` が指す表現が、ワークスペースにあるか
                     if let Err(e) = crate::motion::check_sets(&m, &self.state.representations) {
-                        self.status_message =
-                            Some(StatusMessage::error(format!("Export failed: {e}")));
-                        return Task::none();
+                        return self.movie_not_started(e.text(self.lang));
                     }
                     options.fps = m.fps;
                     Some(m)
@@ -142,21 +140,15 @@ impl Yui {
                     .and_then(|((w, h), cam)| {
                         even_size(w, h)
                             .map(|s| (s, cam))
-                            .ok_or_else(|| "The image size is too small for a movie.".to_string())
+                            .ok_or_else(|| Status::AnimationImageTooSmall.text(self.lang))
                     }) {
                     Ok(v) => v,
-                    Err(e) => {
-                        self.status_message =
-                            Some(StatusMessage::error(format!("Export failed: {e}")));
-                        return Task::none();
-                    }
+                    Err(e) => return self.movie_not_started(e),
                 };
                 let total = options.frame_count(self.frame_count(), motion.as_deref());
                 if total == 0 {
-                    self.status_message = Some(StatusMessage::error(
-                        "Export failed: there are no frames to export.".to_string(),
-                    ));
-                    return Task::none();
+                    let reason = Status::NoFramesToExport.text(self.lang);
+                    return self.movie_not_started(reason);
                 }
                 let base_reps = motion
                     .as_deref()
@@ -198,10 +190,18 @@ impl Yui {
         }
     }
 
+    /// 書き出しを始められない理由を、ステータスバーに出す
+    fn movie_not_started(&mut self, reason: String) -> Task<Message> {
+        self.status_message = Some(StatusMessage::error(
+            Status::AnimationNotStarted { error: &reason }.text(self.lang),
+        ));
+        Task::none()
+    }
+
     /// 動きのファイルを選んだ。読めて、検査も通れば、Motion file を選んだ状態にする。誤りは、ダイアログに出す。
     pub(super) fn handle_movie_motion_opened(
         &mut self,
-        result: Result<Option<(String, String)>, String>,
+        result: Result<Option<(String, String)>, crate::i18n::error::UiError>,
     ) {
         match result {
             Ok(Some((name, text))) => {
@@ -265,12 +265,12 @@ impl Yui {
             }
         }
         self.status_message = Some(StatusMessage::info(
-            "Preparing the renderer for the animation...".to_string(),
+            Status::PreparingAnimationRenderer.text(self.lang),
         ));
-        Task::perform(
-            crate::movie_export::create_renderer(),
-            Message::MovieRendererReady,
-        )
+        let lang = self.lang;
+        Task::perform(crate::movie_export::create_renderer(), move |r| {
+            Message::MovieRendererReady(r.map_err(|e| e.text(lang)))
+        })
     }
 
     pub(super) fn handle_movie_renderer_ready(
@@ -305,10 +305,13 @@ impl Yui {
                     job.bytes_kept += data.len();
                     if job.bytes_kept > crate::movie_export::WEB_MAX_FRAME_BYTES {
                         let (n, mb) = (job.next + 1, job.bytes_kept / (1024 * 1024));
-                        return self.movie_failed(format!(
-                            "{n} frames already take {mb} MB, more than the browser can hold ({} MB). Use a smaller width or fewer frames, or the desktop app.",
-                            crate::movie_export::WEB_MAX_FRAME_BYTES / (1024 * 1024)
-                        ));
+                        let reason = Status::AnimationTooLarge {
+                            frames: n,
+                            mb,
+                            max_mb: crate::movie_export::WEB_MAX_FRAME_BYTES / (1024 * 1024),
+                        }
+                        .text(self.lang);
+                        return self.movie_failed(reason);
                     }
                     job.frames.push(ZipEntry {
                         name: frame_file_name(job.next),
@@ -332,18 +335,24 @@ impl Yui {
         }
         let (k, total) = (job.next, job.total);
         let Some(request) = self.movie_next_request() else {
-            return self.movie_failed("The animation job is incomplete.".to_string());
+            return self.movie_failed(Status::AnimationJobIncomplete.text(self.lang));
         };
         let renderer = self
             .movie
             .as_ref()
             .and_then(|j| j.renderer.clone())
             .expect("the renderer is ready before the first frame");
-        self.status_message = Some(StatusMessage::info(format!(
-            "Exporting the animation: frame {}/{total} (Cancel in the bar above)",
-            k + 1
-        )));
-        Task::perform(render_one(renderer, request), Message::MovieFrameDone)
+        self.status_message = Some(StatusMessage::info(
+            Status::ExportingFrame {
+                frame: k + 1,
+                total,
+            }
+            .text(self.lang),
+        ));
+        let lang = self.lang;
+        Task::perform(render_one(renderer, request), move |r| {
+            Message::MovieFrameDone(r.map_err(|e| e.text(lang)))
+        })
     }
 
     /// 次のフレームの準備（視点を決める、再生のフレームを表示する、描くものを作る）
@@ -446,14 +455,12 @@ impl Yui {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                return self.movie_failed(
-                    "Saving to memory is only used by the browser build.".to_string(),
-                );
+                return self.movie_failed(Status::MemorySavingOnlyInBrowser.text(self.lang));
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.movie_failed("The animation job is incomplete.".to_string())
+            self.movie_failed(Status::AnimationJobIncomplete.text(self.lang))
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.movie_encode_to_folder()
@@ -462,13 +469,14 @@ impl Yui {
     /// 溜めた PNG を、zip の 1 つのファイルにして返す（名前つき）。溜めたものは、取り出して空にする。
     #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn movie_zip(&mut self) -> Result<(Vec<u8>, String), String> {
+        let lang = self.lang;
         let job = self
             .movie
             .as_mut()
-            .ok_or_else(|| "The animation job is incomplete.".to_string())?;
+            .ok_or_else(|| Status::AnimationJobIncomplete.text(lang))?;
         let entries = std::mem::take(&mut job.frames);
         job.bytes_kept = 0;
-        let zip = crate::zip_store::build_zip(&entries)?;
+        let zip = crate::zip_store::build_zip(&entries).map_err(|e| e.text(lang))?;
         Ok((
             zip,
             crate::movie_export::zip_file_name(env!("CARGO_PKG_VERSION")),
@@ -482,10 +490,13 @@ impl Yui {
             Ok(v) => v,
             Err(e) => return self.movie_failed(e),
         };
-        self.status_message = Some(StatusMessage::info(format!(
-            "Saving '{name}' ({} MB)...",
-            zip.len() / (1024 * 1024)
-        )));
+        self.status_message = Some(StatusMessage::info(
+            Status::SavingZip {
+                file: &name,
+                mb: zip.len() / (1024 * 1024),
+            }
+            .text(self.lang),
+        ));
         Task::perform(
             crate::movie_export::save_zip(self.lang, zip, name),
             Message::MovieZipSaved,
@@ -502,11 +513,16 @@ impl Yui {
         };
         let (total, fps) = (job.total, job.options.fps);
         let message = match result {
-            Ok(Some(name)) => StatusMessage::info(format!(
-                "Downloaded '{name}': {total} PNG frames ({fps} fps). To make a video, unzip it and run: ffmpeg -framerate {fps} -i frame_%04d.png -c:v libx264 -pix_fmt yuv420p movie.mp4"
-            )),
-            Ok(None) => StatusMessage::warning("The animation was not saved.".to_string()),
-            Err(e) => StatusMessage::error(format!("Animation export failed: {e}")),
+            Ok(Some(name)) => StatusMessage::info(
+                Status::AnimationDownloaded {
+                    file: &name,
+                    total,
+                    fps,
+                }
+                .text(self.lang),
+            ),
+            Ok(None) => StatusMessage::warning(Status::AnimationNotSaved.text(self.lang)),
+            Err(e) => StatusMessage::error(Status::AnimationFailed { error: &e }.text(self.lang)),
         };
         self.restore_after_movie();
         self.movie = None;
@@ -522,19 +538,24 @@ impl Yui {
         };
         let (dir, fps, make_mp4) = (job.dir.clone(), job.options.fps, job.options.make_mp4);
         let Some(dir) = dir else {
-            return self.movie_failed("The animation job is incomplete.".to_string());
+            return self.movie_failed(Status::AnimationJobIncomplete.text(self.lang));
         };
         if !make_mp4 {
             return self.movie_finished(None);
         }
-        self.status_message = Some(StatusMessage::info(
-            "Making the MP4 with ffmpeg...".to_string(),
-        ));
+        self.status_message = Some(StatusMessage::info(Status::MakingMp4.text(self.lang)));
+        let lang = self.lang;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || crate::movie_export::run_ffmpeg(&dir, fps))
                     .await
-                    .map_err(|e| format!("ffmpeg could not be run: {e}"))?
+                    .map_err(|e| {
+                        Status::FfmpegNotRun {
+                            error: &e.to_string(),
+                        }
+                        .text(lang)
+                    })?
+                    .map_err(|e| e.text(lang))
             },
             Message::MovieEncoded,
         )
@@ -555,11 +576,14 @@ impl Yui {
                 let dir = self.movie.as_ref().and_then(|j| j.dir.clone());
                 self.restore_after_movie();
                 self.movie = None;
-                self.status_message = Some(StatusMessage::error(format!(
-                    "The frames were written{}, but the MP4 failed: {e}",
-                    dir.map(|d| format!(" to '{}'", d.display()))
-                        .unwrap_or_default()
-                )));
+                let dir = dir.map(|d| d.display().to_string());
+                self.status_message = Some(StatusMessage::error(
+                    Status::Mp4Failed {
+                        dir: dir.as_deref(),
+                        error: &e,
+                    }
+                    .text(self.lang),
+                ));
                 Task::none()
             }
         }
@@ -573,21 +597,26 @@ impl Yui {
         };
         let (total, fps) = (job.total, job.options.fps);
         let dir = job.dir.clone().unwrap_or_default();
+        let dir_shown = dir.display().to_string();
         let message = match mp4 {
-            Some(Some(path)) => format!(
-                "Exported {total} frames and the MP4 '{}' ({fps} fps)",
-                path.display()
-            ),
-            Some(None) => format!(
-                "Exported {total} frames to '{}'. ffmpeg was not found, so there is no MP4; with ffmpeg: {}",
-                dir.display(),
-                ffmpeg_hint(&dir, fps)
-            ),
-            None => format!(
-                "Exported {total} frames to '{}'. To make an MP4: {}",
-                dir.display(),
-                ffmpeg_hint(&dir, fps)
-            ),
+            Some(Some(path)) => Status::ExportedMp4 {
+                total,
+                path: &path.display().to_string(),
+                fps,
+            }
+            .text(self.lang),
+            Some(None) => Status::ExportedFramesNoFfmpeg {
+                total,
+                dir: &dir_shown,
+                command: &ffmpeg_hint(&dir, fps),
+            }
+            .text(self.lang),
+            None => Status::ExportedFrames {
+                total,
+                dir: &dir_shown,
+                command: &ffmpeg_hint(&dir, fps),
+            }
+            .text(self.lang),
         };
         self.restore_after_movie();
         self.movie = None;
@@ -601,9 +630,9 @@ impl Yui {
             let written = job.next;
             self.restore_after_movie();
             self.movie = None;
-            self.status_message = Some(StatusMessage::warning(format!(
-                "The animation export was cancelled ({written} frames were written)."
-            )));
+            self.status_message = Some(StatusMessage::warning(
+                Status::AnimationCancelled { written }.text(self.lang),
+            ));
         }
         Task::none()
     }
@@ -611,9 +640,9 @@ impl Yui {
     fn movie_failed(&mut self, error: String) -> Task<Message> {
         self.restore_after_movie();
         self.movie = None;
-        self.status_message = Some(StatusMessage::error(format!(
-            "Animation export failed: {error}"
-        )));
+        self.status_message = Some(StatusMessage::error(
+            Status::AnimationFailed { error: &error }.text(self.lang),
+        ));
         Task::none()
     }
 
@@ -664,7 +693,7 @@ impl Yui {
 async fn render_one(
     renderer: SharedRenderer,
     request: FrameRequest,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, crate::i18n::error::UiError> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(path) = request.path {
         return match request.right_primitive {
@@ -889,7 +918,7 @@ mod tests {
         assert_eq!(app.movie_options.source, MovieSource::Spin, "not selected");
 
         // 読めなかったとき（文字コードなど）も、状態に残る
-        let _ = app.update(Message::MovieMotionOpened(Err("not UTF-8".to_string())));
+        let _ = app.update(Message::MovieMotionOpened(Err("not UTF-8".into())));
         assert!(matches!(
             app.movie_motion,
             crate::movie_export::MotionState::Failed { .. }

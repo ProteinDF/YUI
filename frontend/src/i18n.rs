@@ -5,6 +5,10 @@
 
 use crate::playback::LoopMode;
 
+/// 画面の下の状態の表示と、エラーの文
+pub mod error;
+pub mod status;
+
 /// 表示に使う言語
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Lang {
@@ -1148,6 +1152,14 @@ pub fn spin_speed_label(lang: Lang, deg_per_sec: f32) -> String {
     }
 }
 
+/// エラーの本文の前置き（本文は、呼び出し側で訳すか、英語のまま渡す）
+pub fn error_prefix_label(lang: Lang, body: &str) -> String {
+    match lang {
+        Lang::En => format!("Error: {body}"),
+        Lang::Ja => format!("エラー: {body}"),
+    }
+}
+
 /// 表示形式の一覧の件数
 pub fn items_count_label(lang: Lang, n: usize) -> String {
     match lang {
@@ -1196,6 +1208,25 @@ pub fn model_node_label(lang: Lang, key: &str) -> String {
 /// 構造ツリーの鎖の行
 pub fn chain_node_label(lang: Lang, key: &str) -> String {
     format!("{} {key}", tr(lang, Msg::Chain))
+}
+
+/// 構造ツリーの項目の名前を訳す。
+///
+/// `label` はアクションにも使う英語の名前。訳すのはモデル（`key` が `m:`）と鎖（`c:`）の行で、
+/// 残基と原子の名前はそのまま返す。
+pub fn tree_node_name(lang: Lang, key: &str, label: &str) -> String {
+    let translated = if key.starts_with("m:") {
+        label
+            .strip_prefix("Model ")
+            .map(|model| model_node_label(lang, model))
+    } else if key.starts_with("c:") {
+        label
+            .strip_prefix("Chain ")
+            .map(|chain| chain_node_label(lang, chain))
+    } else {
+        None
+    };
+    translated.unwrap_or_else(|| label.to_string())
 }
 
 /// 鎖の数
@@ -1725,6 +1756,7 @@ mod tests {
                 plugin_failed_label(Lang::Ja, ""),
                 about_version_label(Lang::Ja, ""),
                 about_build_label(Lang::Ja, ""),
+                error_prefix_label(Lang::Ja, ""),
                 orbital_label(Lang::Ja, n, n, n),
                 dataset_label(Lang::Ja, n, n),
                 residues_plotted_label(Lang::Ja, n, n),

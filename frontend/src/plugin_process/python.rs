@@ -305,7 +305,9 @@ def register(app):
     }
 
     fn rejected(reason: &str) -> CommandOutcome {
-        Err(CommandError::Rejected(reason.to_string()))
+        Err(CommandError::Rejected(
+            crate::i18n::error::PluginReason::External(reason.to_string()),
+        ))
     }
 
     #[test]

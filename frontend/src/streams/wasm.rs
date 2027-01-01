@@ -1,4 +1,5 @@
 use crate::Message;
+use crate::i18n::error::UiError;
 use crate::log_viewer;
 use crate::terminal_pane;
 use iced::futures::{SinkExt, StreamExt};
@@ -94,10 +95,8 @@ fn connect_log_stream(
                 &format!("[YUI WASM WS] Failed to connect log stream to {url}").into(),
             );
             let _ = tx
-                .send(log_viewer::LogViewerMessage::StreamMessageReceived(
-                    log_viewer::LogStreamMessage::Error(format!(
-                        "Failed to connect to log stream at {url}"
-                    )),
+                .send(log_viewer::LogViewerMessage::StreamFailed(
+                    UiError::LogStreamConnect(url.clone()),
                 ))
                 .await;
             let _ = tx
@@ -172,9 +171,9 @@ fn connect_terminal_stream(
                 &format!("[YUI WASM WS] Failed to connect terminal stream to {url}").into(),
             );
             let _ = tx
-                .send(terminal_pane::TerminalPaneMessage::Error(format!(
-                    "Failed to connect to terminal session at {url}"
-                )))
+                .send(terminal_pane::TerminalPaneMessage::Error(
+                    UiError::TerminalConnect(url.clone()),
+                ))
                 .await;
             let _ = tx
                 .send(terminal_pane::TerminalPaneMessage::Disconnected)

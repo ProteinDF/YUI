@@ -1,6 +1,7 @@
 //! 選択の操作（architecture.md 8.9節）。選択の状態は `Yui.selection`（利用者ごと。保存しない）。
 
 use super::Yui;
+use crate::i18n::status::Status;
 use crate::i18n::{Msg, residues_plotted_label, tr};
 use crate::pane_view::PlotKind;
 use crate::plot::{PlotAdapter, pytools, ramachandran, sample};
@@ -153,31 +154,39 @@ impl Yui {
     pub(super) fn clear_selection(&mut self) {
         if !self.selection.is_empty() {
             self.selection.clear();
-            self.status_message = Some(StatusMessage::info("Selection cleared".to_string()));
+            self.status_message = Some(StatusMessage::info(
+                Status::SelectionCleared.text(self.lang),
+            ));
         }
     }
 
     /// 今の選択を、名前付き選択として保存する（選択そのものは保存しないので、残したいときに使う）
     pub(super) fn save_selection_as_named(&mut self) {
         if self.selection.is_empty() {
-            self.status_message = Some(StatusMessage::warning("Nothing is selected".to_string()));
+            self.status_message = Some(StatusMessage::warning(
+                Status::NothingSelected.text(self.lang),
+            ));
             return;
         }
         let selector = Selector::AtomIds(self.selection.iter().copied().collect());
         let name =
             crate::named_selections::generate_unique_selection_name(&self.state.named_selections);
         self.state.named_selections.insert(name.clone(), selector);
-        self.status_message = Some(StatusMessage::info(format!(
-            "Saved {} selected atom(s) as named selection '{name}'",
-            self.selection.len()
-        )));
+        self.status_message = Some(StatusMessage::info(
+            Status::SelectionSavedAsNamed {
+                atoms: self.selection.len(),
+                name: &name,
+            }
+            .text(self.lang),
+        ));
     }
 
     fn report_selection(&mut self) {
-        self.status_message = Some(StatusMessage::info(match self.selection.len() {
-            0 => "Selection cleared".to_string(),
-            n => format!("{n} atom(s) selected"),
-        }));
+        let status = match self.selection.len() {
+            0 => Status::SelectionCleared,
+            atoms => Status::AtomsSelected { atoms },
+        };
+        self.status_message = Some(StatusMessage::info(status.text(self.lang)));
     }
 }
 

@@ -20,6 +20,7 @@ use std::path::PathBuf;
 
 use crate::context_menu::{self, ContextMenuTarget};
 use crate::file_open_dispatch::FileOpenHandler;
+use crate::i18n::status::{FetchError, Status};
 use crate::i18n::{Msg, tr};
 use crate::log_viewer;
 use crate::menu::{self, MenuTarget};
@@ -94,7 +95,7 @@ pub struct Yui {
     pub(super) state: AppState,
     pub(super) collab_url: Option<String>,
     pub(super) collab_connected: bool,
-    pub(super) rest_error: Option<String>,
+    pub(super) rest_error: Option<FetchError>,
     pub(super) log_viewer: log_viewer::LogViewerState,
     pub(super) terminal_pane: terminal_pane::TerminalPaneState,
     /// 開いているテキストファイル（保存しない、利用者ごとのもの）
@@ -370,7 +371,7 @@ impl Default for Yui {
             commands,
             menus,
             // 設定ファイルに問題があれば、起動時にステータスバーへ警告を出す
-            status_message: startup_settings_message(),
+            status_message: startup_settings_message(language.lang),
             context_menu: None,
             structure_tree: StructureTreeState::new(),
             tree_context_menu: None,
@@ -409,22 +410,22 @@ impl Default for Yui {
     }
 }
 
-async fn fetch_initial_state(http_url: String) -> Result<AppState, String> {
+async fn fetch_initial_state(http_url: String) -> Result<AppState, FetchError> {
     let resp = crate::backend_auth::get(&http_url)
         .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| FetchError::Request(e.to_string()))?;
 
     if !resp.status().is_success() {
-        return Err(format!("HTTP status error: {}", resp.status()));
+        return Err(FetchError::Status(resp.status().to_string()));
     }
 
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("Failed to read response body: {e}"))?;
+        .map_err(|e| FetchError::Body(e.to_string()))?;
 
     let (_version, _compression, state) = yui_core::packing::unpack_app_state(&bytes)
-        .map_err(|e| format!("Failed to decode AppState from MsgPack: {e}"))?;
+        .map_err(|e| FetchError::Decode(e.to_string()))?;
 
     Ok(state)
 }
@@ -708,8 +709,12 @@ impl Yui {
                         }
                         Ok(false) => {}
                         Err(e) => {
-                            self.status_message =
-                                Some(crate::status_bar::StatusMessage::warning(e));
+                            self.status_message = Some(crate::status_bar::StatusMessage::warning(
+                                Status::CubeAtomsFailed {
+                                    error: &e.to_string(),
+                                }
+                                .text(self.lang),
+                            ));
                         }
                     }
                 }
@@ -738,9 +743,9 @@ impl Yui {
             }
             Ok(None) => Task::none(),
             Err(e) => {
-                self.status_message = Some(crate::status_bar::StatusMessage::error(format!(
-                    "Error: {e}"
-                )));
+                self.status_message = Some(crate::status_bar::StatusMessage::error(
+                    Status::CubeOpenFailed { error: &e }.text(self.lang),
+                ));
                 Task::none()
             }
         }
@@ -822,7 +827,10 @@ impl Yui {
         }
         let job = cube.job(&self.state.cube_view);
         cube.busy = true;
-        Task::perform(crate::cube_view::run_job_async(job), Message::CubeJobDone)
+        Task::perform(
+            crate::cube_view::run_job_async(job, self.lang),
+            Message::CubeJobDone,
+        )
     }
 
     /// 等値面の計算が終わったとき
@@ -836,9 +844,9 @@ impl Yui {
         cube.busy = false;
         match result {
             Err(e) => {
-                self.status_message = Some(crate::status_bar::StatusMessage::error(format!(
-                    "Error: {e}"
-                )));
+                self.status_message = Some(crate::status_bar::StatusMessage::error(
+                    Status::CubeSurfaceFailed { error: &e }.text(self.lang),
+                ));
                 // 何も表示していなければ、開けなかったものとして閉じる
                 if cube.shown.is_none() {
                     self.cube = None;
@@ -849,21 +857,29 @@ impl Yui {
                 if iso.dataset == self.state.cube_view.dataset {
                     let first = cube.shown.as_ref().is_none_or(|s| s.dataset != iso.dataset);
                     if first {
-                        let what = match cube.set.orbital_number(iso.dataset) {
-                            Some(o) => format!("orbital {o}"),
-                            None => "the data".to_string(),
-                        };
+                        let orbital = cube.set.orbital_number(iso.dataset).map(|o| o.to_string());
+                        let orbital = orbital.as_deref();
+                        let file = cube.file_name.as_str();
+                        let isolevel = iso.isolevel;
                         self.status_message = Some(
                             if iso.positive.indices.is_empty() && iso.negative.indices.is_empty() {
-                                crate::status_bar::StatusMessage::warning(format!(
-                                    "CUBE '{}' ({what}) has no surface at ±{:.4}; lower the isolevel",
-                                    cube.file_name, iso.isolevel
-                                ))
+                                crate::status_bar::StatusMessage::warning(
+                                    Status::CubeNoSurface {
+                                        file,
+                                        orbital,
+                                        isolevel,
+                                    }
+                                    .text(self.lang),
+                                )
                             } else {
-                                crate::status_bar::StatusMessage::info(format!(
-                                    "Opened CUBE '{}' ({what}), isosurface at ±{:.4}",
-                                    cube.file_name, iso.isolevel
-                                ))
+                                crate::status_bar::StatusMessage::info(
+                                    Status::CubeOpened {
+                                        file,
+                                        orbital,
+                                        isolevel,
+                                    }
+                                    .text(self.lang),
+                                )
                             },
                         );
                     }
@@ -891,7 +907,7 @@ impl Yui {
             self.state.cube_view = Default::default();
             self.refresh_surface_batches();
             self.status_message = Some(crate::status_bar::StatusMessage::info(
-                "Closed the CUBE file".to_string(),
+                Status::CubeClosed.text(self.lang),
             ));
         }
     }
@@ -904,7 +920,10 @@ impl Yui {
         self.refresh_surface_batches();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = self.state.data_paths.cube_path.clone() {
-            return Task::perform(crate::cube_view::open_cube_path(path), Message::CubeOpened);
+            return Task::perform(
+                crate::cube_view::open_cube_path(path, self.lang),
+                Message::CubeOpened,
+            );
         }
         self.state.data_paths.cube_path = None;
         Task::none()
@@ -945,13 +964,16 @@ impl Yui {
 
     pub fn title(&self) -> String {
         if self.collab_connected {
-            String::from("YUI [Online / Collab Connected]")
+            Status::TitleOnline.text(self.lang)
         } else if let Some(ref err) = self.rest_error {
-            format!("YUI [Offline / REST Error: {err}]")
+            Status::TitleRestError {
+                error: &err.text(self.lang),
+            }
+            .text(self.lang)
         } else if self.collab_url.is_some() {
-            String::from("YUI [Connecting to Backend...]")
+            Status::TitleConnecting.text(self.lang)
         } else {
-            String::from("YUI [Local Standalone]")
+            Status::TitleStandalone.text(self.lang)
         }
     }
 
@@ -1170,11 +1192,6 @@ impl Yui {
             ConnectionStatus, StatusBarInput, build_status_bar_fields, view_status_bar,
         };
 
-        let connection = ConnectionStatus::from_flags(
-            self.collab_connected,
-            self.rest_error.as_deref(),
-            self.collab_url.is_some(),
-        );
         // backend のデモ構造のように、平坦化キャッシュだけが届いている場合も数を表示する
         let structure_counts = has_structure(&self.state).then_some((
             self.state.molecule.atoms.len(),
@@ -1188,13 +1205,20 @@ impl Yui {
 
         let trajectory_label = self.trajectory.as_ref().map(|t| {
             format!(
-                "step {} ({}/{})",
-                t.step,
+                "{} ({}/{})",
+                crate::i18n::step_label(self.lang, t.step),
                 t.current + 1,
                 t.traj.frame_count()
             )
         });
+        let rest_error = self.rest_error.as_ref().map(|e| e.text(self.lang));
+        let connection = ConnectionStatus::from_flags(
+            self.collab_connected,
+            rest_error.as_deref(),
+            self.collab_url.is_some(),
+        );
         let fields = build_status_bar_fields(&StatusBarInput {
+            lang: self.lang,
             message: self.status_message.as_ref(),
             structure_counts,
             active_model: self.state.active_model.as_deref(),
@@ -1443,13 +1467,14 @@ impl Yui {
                             &camera,
                             size,
                         )
+                        .map_err(|e| e.text(self.lang))
                     },
                 );
                 let svg = match svg {
                     Ok(svg) => svg,
                     Err(e) => {
                         self.status_message = Some(crate::status_bar::StatusMessage::error(
-                            format!("Export failed: {e}"),
+                            Status::ImageExportFailed { error: &e }.text(self.lang),
                         ));
                         return Task::none();
                     }
@@ -1502,20 +1527,23 @@ impl Yui {
         }
         state.apply(&action);
         let base = self.backend_http_base();
+        let lang = self.lang;
         let state = self.share_dialog.as_ref().expect("checked above");
         match action {
             A::Create => Task::perform(
-                share::create_invite(base, state.role, state.lifetime),
+                share::create_invite(base, state.role, state.lifetime, lang),
                 |r| Message::Share(A::Created(r)),
             ),
             // 作れたら、一覧も新しくする
             A::Created(Ok(_)) | A::Revoked(Ok(_)) => {
-                Task::perform(share::list_invites(base), |r| Message::Share(A::Listed(r)))
+                Task::perform(share::list_invites(base, lang), |r| {
+                    Message::Share(A::Listed(r))
+                })
             }
-            A::Refresh => {
-                Task::perform(share::list_invites(base), |r| Message::Share(A::Listed(r)))
-            }
-            A::Revoke(id) => Task::perform(share::revoke_invite(base, id), |r| {
+            A::Refresh => Task::perform(share::list_invites(base, lang), |r| {
+                Message::Share(A::Listed(r))
+            }),
+            A::Revoke(id) => Task::perform(share::revoke_invite(base, id, lang), |r| {
                 Message::Share(A::Revoked(r))
             }),
             A::CopyLink => match &state.created {
@@ -1548,7 +1576,7 @@ impl Yui {
                         Ok(v) => v,
                         Err(e) => {
                             self.status_message = Some(crate::status_bar::StatusMessage::error(
-                                format!("Export failed: {e}"),
+                                Status::ImageExportFailed { error: &e }.text(self.lang),
                             ));
                             return Task::none();
                         }
@@ -1593,7 +1621,7 @@ impl Yui {
                     options.stereo.mode,
                 ));
                 self.status_message = Some(crate::status_bar::StatusMessage::info(
-                    "Choose a file for the PNG; the image is rendered after that...".to_string(),
+                    Status::ChooseFileForPng.text(self.lang),
                 ));
                 Task::perform(
                     crate::png_export::export_png_file(
@@ -1627,7 +1655,9 @@ impl Yui {
             Some((w, h)) => w / h,
             None => self.window_size.width / self.window_size.height.max(1.0),
         };
-        let (w, h) = canvas.size(width, pane_aspect)?;
+        let (w, h) = canvas
+            .size(width, pane_aspect)
+            .map_err(|e| e.text(self.lang))?;
         let points = if canvas.fit_all {
             viewport::fit_target_positions(
                 &self.state.molecule,
@@ -2359,13 +2389,17 @@ const TAB_DRAG_GHOST_THRESHOLD: f32 = 4.0;
 const TAB_DRAG_GHOST_OFFSET: [f32; 2] = [12.0, 10.0];
 
 /// 起動時の設定の警告を、ステータスバーに出す 1 つのメッセージにする（なければ `None`）
-fn startup_settings_message() -> Option<crate::status_bar::StatusMessage> {
+fn startup_settings_message(lang: crate::i18n::Lang) -> Option<crate::status_bar::StatusMessage> {
     let warnings = crate::user_settings::startup_warnings();
     if warnings.is_empty() {
         None
     } else {
+        let warnings: Vec<String> = warnings.iter().map(|w| w.text(lang)).collect();
         Some(crate::status_bar::StatusMessage::warning(
-            warnings.join("  |  "),
+            Status::SettingsWarnings {
+                warnings: &warnings.join("  |  "),
+            }
+            .text(lang),
         ))
     }
 }

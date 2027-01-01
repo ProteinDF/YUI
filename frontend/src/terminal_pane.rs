@@ -3,6 +3,7 @@
 //! architecture.md 13.2節・13.4節に基づき、backend の PTY セッションと通信し、
 //! vt100 クレートで ANSI/VT エスケープシーケンスをパースしてセルグリッドを描画します。
 
+use crate::i18n::error::UiError;
 use crate::i18n::{self, Lang, Msg, tr};
 use crate::terminal_grid::{GridCell, TerminalGrid};
 use crate::ui_style::palette;
@@ -185,7 +186,7 @@ pub enum TerminalPaneMessage {
     /// WebSocket 切断
     Disconnected,
     /// エラー通知
-    Error(String),
+    Error(UiError),
 }
 
 /// ツールバーに出す接続の状態。文字は保存せず、表示するときに言語に合わせて作る
@@ -200,8 +201,8 @@ pub enum TerminalStatus {
     Disconnected,
     ConnectedLocalShell,
     ConnectedHostPty,
-    /// エラー（本文は訳さない）
-    Error(String),
+    /// エラー。種類で持ち、表示するときに訳す（OS の本文は訳さない）
+    Error(UiError),
 }
 
 impl TerminalStatus {
@@ -214,8 +215,7 @@ impl TerminalStatus {
             Self::Disconnected => Msg::Disconnected,
             Self::ConnectedLocalShell => Msg::ConnectedLocalShell,
             Self::ConnectedHostPty => Msg::ConnectedHostPty,
-            // エラーは、前置きも含めて英語のまま
-            Self::Error(err) => return format!("Error: {err}"),
+            Self::Error(err) => return i18n::error_prefix_label(lang, &err.text(lang)),
         };
         tr(lang, msg).to_string()
     }
@@ -1234,8 +1234,8 @@ mod tests {
         state.update(TerminalPaneMessage::Disconnected);
         assert_eq!(both(&state), same("Disconnected", "切断しました"));
         // エラーは、どちらの言語でも英語。端末の画面の文字は変えない
-        state.update(TerminalPaneMessage::Error("boom".to_string()));
-        assert_eq!(both(&state), same("Error: boom", "Error: boom"));
+        state.update(TerminalPaneMessage::Error("boom".into()));
+        assert_eq!(both(&state), same("Error: boom", "エラー: boom"));
         assert!(state.parser.screen().contents().is_empty());
     }
 
