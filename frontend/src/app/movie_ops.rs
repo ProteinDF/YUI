@@ -137,6 +137,7 @@ impl Yui {
                 };
                 let (size, camera) = match self
                     .export_canvas(&options.canvas, options.width)
+                    .map_err(|e| e.text(self.lang))
                     .and_then(|((w, h), cam)| {
                         even_size(w, h)
                             .map(|s| (s, cam))

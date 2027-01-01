@@ -5,7 +5,7 @@
 //! 配色（Color）の変更、追加・削除、およびコンテキストメニュー操作を提供する。
 
 use crate::i18n::{self, Lang, Msg, tr};
-use crate::ui_style::palette;
+use crate::ui_style::{palette, symbol};
 use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, slider, text};
 use iced::{Alignment, Border, Element, Length, Padding};
 use yui_core::interaction::InteractionKind;
@@ -214,7 +214,7 @@ pub fn view_representation_inspector<'a, Message: Clone + 'a>(
 }
 
 /// 表示形式のボタンの文字。表示方法の名前はどの言語でも英語で、相互作用だけは訳す
-fn kind_button_label(lang: Lang, kind: RepresentationKind) -> &'static str {
+pub(crate) fn kind_button_label(lang: Lang, kind: RepresentationKind) -> &'static str {
     match kind {
         RepresentationKind::BallAndStick => "Ball&Stick",
         RepresentationKind::Cartoon => "Cartoon",
@@ -226,10 +226,22 @@ fn kind_button_label(lang: Lang, kind: RepresentationKind) -> &'static str {
     }
 }
 
-/// 「選択:」の値。英語は今の表示（`Debug`）のまま、日本語は名前付き選択の要約と同じ書き方にする
+/// 端のない範囲（`i32::MIN` / `i32::MAX`）を含むか。`And` / `Or` / `Not` の中も調べる
+fn has_open_range(selector: &Selector) -> bool {
+    match selector {
+        Selector::ResidueRange { start, end, .. } => *start == i32::MIN || *end == i32::MAX,
+        Selector::And(subs) | Selector::Or(subs) => subs.iter().any(has_open_range),
+        Selector::Not { inner } => has_open_range(inner),
+        _ => false,
+    }
+}
+
+/// 「選択:」の値。英語は今の表示（`Debug`）のまま、日本語は名前付き選択の要約と同じ書き方にする。
+/// ただし、端のない範囲は内部の値を見せないように、英語でも要約にする
 fn selection_value(lang: Lang, selector: &Selector) -> String {
     match (lang, selector) {
-        (Lang::En, _) => format!("{selector:?}"),
+        (Lang::En, _) if !has_open_range(selector) => format!("{selector:?}"),
+        (Lang::En, _) => crate::named_selections::format_selector_summary(selector, lang),
         // 要約では「すべての原子」だが、ここは「選択:」の後ろなので短くする
         (Lang::Ja, Selector::All) => tr(lang, Msg::AllModels).to_string(),
         (Lang::Ja, _) => crate::named_selections::format_selector_summary(selector, lang),
@@ -245,9 +257,9 @@ fn render_representation_card<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     // 可視性トグルアイコン
     let (vis_icon, vis_color) = if rep.visible {
-        ("👁", palette().visible_icon)
+        (symbol::VISIBLE, palette().visible_icon)
     } else {
-        ("🚫", palette().text_subtle)
+        (symbol::HIDDEN, palette().text_subtle)
     };
 
     let vis_btn = button(text(vis_icon).size(12))
@@ -260,7 +272,7 @@ fn render_representation_card<'a, Message: Clone + 'a>(
         .on_press(on_action(RepresentationAction::ToggleVisibility(index)));
 
     // 削除ボタン
-    let del_btn = button(text("✕").size(11))
+    let del_btn = button(text(symbol::CLOSE).size(11))
         .padding(Padding::from([2, 6]))
         .style(|_theme, status| match status {
             button::Status::Hovered => button::Style {
@@ -597,6 +609,36 @@ mod tests {
         let ids = Selector::AtomIds(vec![1, 2]);
         assert_eq!(selection_value(Lang::En, &ids), "AtomIds([1, 2])");
         assert_eq!(selection_value(Lang::Ja, &ids), "原子 ID: [1, 2]");
+    }
+
+    #[test]
+    fn test_open_ranges_are_not_shown_as_internal_numbers() {
+        let chain = Selector::ResidueRange {
+            chain: Some("A".to_string()),
+            start: i32::MIN,
+            end: i32::MAX,
+        };
+        assert_eq!(selection_value(Lang::En, &chain), "Chain A (all residues)");
+        assert_eq!(selection_value(Lang::Ja, &chain), "鎖 A (すべての残基)");
+        for selector in [
+            Selector::Not {
+                inner: Box::new(chain.clone()),
+            },
+            Selector::And(vec![Selector::All, chain.clone()]),
+            Selector::Or(vec![chain]),
+        ] {
+            for lang in [Lang::En, Lang::Ja] {
+                let shown = selection_value(lang, &selector);
+                assert!(!shown.contains("2147483"), "{shown}");
+            }
+        }
+        // 両端のある範囲は、英語では今のまま
+        let closed = Selector::ResidueRange {
+            chain: None,
+            start: 1,
+            end: 5,
+        };
+        assert_eq!(selection_value(Lang::En, &closed), format!("{closed:?}"));
     }
 
     #[test]

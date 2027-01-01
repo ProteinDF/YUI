@@ -294,7 +294,26 @@ impl UiError {
         }
     }
 
+    /// 指定した言語の文から、「保存されていません」の注記を除いたもの。
+    /// 外側の文（`Status`）が同じ注記を付けるときに使う（2 回出さないため）。英語の文には注記がない
+    pub fn text_without_unsaved_note(&self, lang: Lang) -> String {
+        match lang {
+            Lang::En => self.en(),
+            Lang::Ja => self.ja_with(false),
+        }
+    }
+
     fn ja(&self) -> String {
+        self.ja_with(true)
+    }
+
+    /// `note` は、保存の失敗に「保存されていません」を添えるか。入れ子のエラーにも引き継ぐ
+    fn ja_with(&self, note: bool) -> String {
+        let unsaved = if note {
+            " (保存されていません)"
+        } else {
+            ""
+        };
         match self {
             UiError::External(e) => e.clone(),
             UiError::Motion(e) => e.ja(),
@@ -308,45 +327,43 @@ impl UiError {
                 format!("'{name}' は正しい UTF-8 の YAML ファイルではありません")
             }
             UiError::InvalidUtf8(e) => format!("UTF-8 として正しくないバイトの並びがあります: {e}"),
-            UiError::SaveFile(e) => {
-                format!("ファイルを保存できませんでした (保存されていません): {e}")
-            }
-            UiError::WriteFile(e) => {
-                format!("ファイルに書き込めませんでした (保存されていません): {e}")
-            }
+            UiError::SaveFile(e) => format!("ファイルを保存できませんでした{unsaved}: {e}"),
+            UiError::WriteFile(e) => format!("ファイルに書き込めませんでした{unsaved}: {e}"),
             UiError::WritePath { path, error } => {
                 format!("'{path}' に書き込めませんでした: {error}")
             }
             UiError::WriteStructureFile(e) => {
-                format!("構造ファイルに書き込めませんでした (保存されていません): {e}")
+                format!("構造ファイルに書き込めませんでした{unsaved}: {e}")
             }
-            UiError::WritePngFile(e) => {
-                format!("PNG ファイルに書き込めませんでした (保存されていません): {e}")
-            }
-            UiError::WriteSvgFile(e) => {
-                format!("SVG ファイルに書き込めませんでした (保存されていません): {e}")
-            }
-            UiError::SaveZip(e) => format!("zip を保存できませんでした (保存されていません): {e}"),
+            UiError::WritePngFile(e) => format!("PNG ファイルに書き込めませんでした{unsaved}: {e}"),
+            UiError::WriteSvgFile(e) => format!("SVG ファイルに書き込めませんでした{unsaved}: {e}"),
+            UiError::SaveZip(e) => format!("zip を保存できませんでした{unsaved}: {e}"),
             UiError::UnsupportedStructureFormat(path) => format!(
                 "'{path}' の形式では構造を書き出せません。対応している拡張子: .pdb, .cif, .mmcif, .ent"
             ),
             UiError::ReadLocalFile(e) => format!("ローカルのファイルを読み込めませんでした: {e}"),
             UiError::OpenDirectory(e) => format!("フォルダーを開けませんでした: {e}"),
             UiError::LoadFolder { path, error } => {
-                format!("'{path}' を読み込めませんでした: {}", error.ja())
+                format!("'{path}' を読み込めませんでした: {}", error.ja_with(note))
             }
             UiError::LoadLocalFolder { path, error } => {
-                format!("ローカルの '{path}' を読み込めませんでした: {}", error.ja())
+                format!(
+                    "ローカルの '{path}' を読み込めませんでした: {}",
+                    error.ja_with(note)
+                )
             }
             UiError::WorkspaceYaml(e) => {
-                format!("ワークスペースの YAML を解析できませんでした: {}", e.ja())
+                format!(
+                    "ワークスペースの YAML を解析できませんでした: {}",
+                    e.ja_with(note)
+                )
             }
             UiError::YamlNeitherFormat(e) => {
                 format!("YAML を解析できませんでした (新しい形式でも古い形式でもありません): {e}")
             }
             UiError::YamlExport(e) => format!("YAML を作れませんでした: {e}"),
             UiError::BackendUnreachable(e) => {
-                format!("バックエンドに接続できません: {}", e.ja())
+                format!("バックエンドに接続できません: {}", e.ja_with(note))
             }
             UiError::HttpRequest(e) => format!("HTTP の要求に失敗しました: {e}"),
             UiError::HttpStatus(e) => format!("HTTP のステータスがエラーです: {e}"),
@@ -395,7 +412,7 @@ impl UiError {
             UiError::FrameRender(e) => format!("フレームを描画できませんでした: {e}"),
             UiError::RendererUnusable => "描画器が使えなくなりました".to_string(),
             UiError::WithAdapter { error, adapter } => {
-                format!("{} (アダプター: {adapter})", error.ja())
+                format!("{} (アダプター: {adapter})", error.ja_with(note))
             }
             UiError::StereoOff => "StereoMode::Off では左右並びの画像を作れません。".to_string(),
             UiError::StereoSize { width, height } => {
@@ -992,9 +1009,12 @@ pub enum SettingsWarning {
 impl SettingsWarning {
     fn en(&self) -> String {
         match self {
-            SettingsWarning::File { source, problem } => format!("{source}: {}", problem.en()),
+            // 狭い画面でも何が悪いかが見えるように、悪い内容を先、場所（長いパス）を後にする
+            SettingsWarning::File { source, problem } => format!("{} ({source})", problem.en()),
             SettingsWarning::Unreadable { path, error } => {
-                format!("Could not read settings file '{path}': {error}; using default settings")
+                format!(
+                    "Could not read the settings file: {error}; using default settings ({path})"
+                )
             }
             SettingsWarning::Plugin { name, reason } => format!("plugin {name}: {}", reason.en()),
             SettingsWarning::NoPluginFolder => {
@@ -1005,9 +1025,9 @@ impl SettingsWarning {
 
     fn ja(&self) -> String {
         match self {
-            SettingsWarning::File { source, problem } => format!("{source}: {}", problem.ja()),
+            SettingsWarning::File { source, problem } => format!("{} ({source})", problem.ja()),
             SettingsWarning::Unreadable { path, error } => format!(
-                "設定ファイル '{path}' を読み込めませんでした: {error}。既定の設定を使います"
+                "設定ファイルを読み込めませんでした: {error}。既定の設定を使います ({path})"
             ),
             SettingsWarning::Plugin { name, reason } => {
                 format!("プラグイン {name}: {}", reason.ja())
@@ -1300,13 +1320,26 @@ mod tests {
             source: "s.yaml".to_string(),
             problem: SettingsProblem::ThemeName("blue".to_string()),
         };
+        // 悪い内容が先、場所が後
         assert_eq!(
             warning.to_string(),
-            "s.yaml: theme 'blue' is not 'dark' or 'light'; using dark"
+            "theme 'blue' is not 'dark' or 'light'; using dark (s.yaml)"
         );
         assert_eq!(
             warning.text(Lang::Ja),
-            "s.yaml: theme 'blue' は 'dark' でも 'light' でもありません。dark を使います"
+            "theme 'blue' は 'dark' でも 'light' でもありません。dark を使います (s.yaml)"
+        );
+        let unreadable = SettingsWarning::Unreadable {
+            path: "s.yaml".to_string(),
+            error: "denied".to_string(),
+        };
+        assert_eq!(
+            unreadable.to_string(),
+            "Could not read the settings file: denied; using default settings (s.yaml)"
+        );
+        assert_eq!(
+            unreadable.text(Lang::Ja),
+            "設定ファイルを読み込めませんでした: denied。既定の設定を使います (s.yaml)"
         );
         let plugin = SettingsWarning::Plugin {
             name: "sample".to_string(),

@@ -139,10 +139,11 @@ fn test_document_tabs_and_both_themes_render() {
         (ThemeKind::Light, "document_tabs_light"),
     ] {
         app.theme = kind;
-        // ドキュメントのタブには、閉じるボタンがある
-        assert!(
-            visible(&app, "×"),
-            "{name}: the close button of a document tab"
+        // ドキュメントのタブには、閉じるボタンがある（同じ「×」は、表示形式のカードの削除にも使う）
+        assert_eq!(
+            count(&app, "×"),
+            app.documents.ids().len() + app.state.representations.len(),
+            "{name}: the close button of each document tab"
         );
         shot(&app, name);
     }
@@ -331,6 +332,69 @@ fn test_a_dragged_tab_follows_the_mouse() {
     // 離すと消える
     let _ = app.update(Message::TabDragEnded);
     assert_eq!(app.tab_drag_ghost_label(), None);
+}
+
+/// `subscription` に、まとめて届いたイベントを流して、出てくるメッセージを集める。
+///
+/// プラグイン API の購読はイベントを使わず、動かすと呼び出しの受け口（プロセスで 1 つ）を取ってしまうので、除く。
+fn deliver(subscription: iced::Subscription<Message>, events: &[iced::Event]) -> Vec<Message> {
+    use iced::advanced::subscription::{Event, Hasher, Recipe, into_recipes};
+    use iced::futures::{FutureExt, StreamExt};
+    use std::hash::Hasher as _;
+
+    fn id(recipe: &dyn Recipe<Output = Message>) -> u64 {
+        let mut hasher = Hasher::default();
+        recipe.hash(&mut hasher);
+        hasher.finish()
+    }
+    let skipped: Vec<u64> = into_recipes(crate::plugin_api::subscription())
+        .iter()
+        .map(|recipe| id(recipe.as_ref()))
+        .collect();
+    let window = iced::window::Id::unique();
+    let mut messages = Vec::new();
+    for recipe in into_recipes(subscription) {
+        if skipped.contains(&id(recipe.as_ref())) {
+            continue;
+        }
+        let input: Vec<Event> = events
+            .iter()
+            .map(|event| Event::Interaction {
+                window,
+                event: event.clone(),
+                status: iced::event::Status::Ignored,
+            })
+            .collect();
+        let mut stream = recipe.stream(iced::futures::stream::iter(input).boxed());
+        // 終わらない購読もあるので、待たずに、いま取り出せる分だけ受け取る
+        while let Some(Some(message)) = stream.next().now_or_never() {
+            messages.push(message);
+        }
+    }
+    messages
+}
+
+#[test]
+fn test_a_tab_released_in_the_same_batch_as_the_press_does_not_stay_dragged() {
+    use iced::mouse::{Button, Event as Mouse};
+    let mut app = Yui::default();
+    // iced は「画面が処理する → その時点の購読に配る → update」の順なので、押す前の購読に、押すと離すが届く
+    let released = deliver(
+        app.subscription(),
+        &[
+            iced::Event::Mouse(Mouse::ButtonPressed(Button::Left)),
+            iced::Event::Mouse(Mouse::ButtonReleased(Button::Left)),
+        ],
+    );
+    let _ = app.update(Message::PaneTabSelected {
+        pane: PaneKind::Bottom,
+        view: ViewId::Terminal,
+    });
+    assert!(app.tab_drag.is_some(), "pressing a tab starts a drag");
+    for message in released {
+        let _ = app.update(message);
+    }
+    assert_eq!(app.tab_drag, None, "the release is not lost");
 }
 
 #[test]
@@ -616,13 +680,14 @@ fn test_representation_card_controls() {
     assert!(click(&mut app, "Cartoon"));
     assert!(!visible(&app, "Opacity:"));
     // 目のアイコン: そのカードだけが、非表示になる
-    assert!(click(&mut app, "👁"));
+    assert!(click(&mut app, "●"));
     assert!(!app.state.representations[0].visible);
-    assert!(visible(&app, "🚫"));
-    assert!(click(&mut app, "🚫"));
+    assert!(visible(&app, "○"));
+    assert!(click(&mut app, "○"));
     assert!(app.state.representations[0].visible);
-    // 削除
-    assert!(click(&mut app, "✕"));
+    // 削除（ドキュメントは開いていないので、「×」はこのカードのものだけ）
+    assert_eq!(count(&app, "×"), 1);
+    assert!(click(&mut app, "×"));
     assert!(app.state.representations.is_empty());
 }
 
@@ -689,8 +754,8 @@ fn test_cube_card_buttons() {
         app.cube.as_ref().unwrap().busy,
         "the new orbital is being computed"
     );
-    // 閉じる
-    assert!(click(&mut app, "✕"));
+    // 閉じる（CUBE のカードは、表示形式のカードより上にあるので、最初の「×」）
+    assert!(click(&mut app, "×"));
     assert!(app.cube.is_none());
     assert!(!visible(&app, "Isolevel:"));
 }
@@ -2290,6 +2355,99 @@ fn test_playback_bar_switches_languages_and_fits() {
     assert!(click(&mut app, "再生"));
     assert!(app.playback.playing);
     assert_fit_in_one_line(&app, &[("一時停止", 11.0), ("ループ: 往復", 11.0)]);
+}
+
+#[test]
+fn test_playback_bar_stays_inside_the_center_pane_at_narrow_widths() {
+    use crate::i18n::{self, Lang, Msg, tr};
+
+    for width in [700.0, 1024.0] {
+        for lang in [Lang::En, Lang::Ja] {
+            let mut app = app_with_models();
+            app.lang = lang;
+            app.window_size = iced::Size::new(width, 768.0);
+            let loop_text = i18n::loop_label(lang, app.playback.loop_mode);
+            let fps = format!("{} fps", app.playback.fps);
+
+            let _gpu = crate::test_gpu::lock();
+            let mut ui =
+                iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+            let found = texts(&mut ui);
+            // 右の区画の見出し・タブの左端と、下の区画の見出しの上端
+            let right_pane = found
+                .iter()
+                .filter(|t| t.0 == tr(lang, Msg::Inspector))
+                .map(|t| t.1.x)
+                .fold(f32::INFINITY, f32::min);
+            let bottom_pane = found
+                .iter()
+                .find(|t| t.0 == tr(lang, Msg::BottomPanels))
+                .map(|t| t.1.y)
+                .expect("the bottom pane title");
+            for label in [
+                "|◀",
+                tr(lang, Msg::Play),
+                "▶|",
+                fps.as_str(),
+                loop_text.as_str(),
+            ] {
+                let (_, bounds, visible_bounds) = found
+                    .iter()
+                    .find(|t| t.0 == label)
+                    .unwrap_or_else(|| panic!("'{label}' is on the screen ({lang:?} {width})"));
+                assert!(
+                    bounds.height < 11.0 * 1.3 + 0.5,
+                    "'{label}' wraps ({lang:?} {width}): {bounds:?}"
+                );
+                assert!(
+                    visible_bounds.is_some_and(|v| {
+                        v.width >= bounds.width - 0.5 && v.height >= bounds.height - 0.5
+                    }),
+                    "'{label}' is cut off ({lang:?} {width}): {bounds:?} {visible_bounds:?}"
+                );
+                // 見出しの左の余白 (8) の分を引いた位置が、中央の区画の右端
+                assert!(
+                    bounds.x + bounds.width <= right_pane - 8.0
+                        && bounds.y + bounds.height <= bottom_pane,
+                    "'{label}' leaves the center pane ({lang:?} {width}): {bounds:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_the_left_heading_and_tab_wrap_inside_a_narrow_pane() {
+    use crate::i18n::{Lang, Msg, tr};
+
+    let app = Yui {
+        lang: Lang::Ja,
+        window_size: iced::Size::new(700.0, 768.0),
+        ..Yui::default()
+    };
+    let _gpu = crate::test_gpu::lock();
+    let mut ui = iced_test::Simulator::with_size(real_font_settings(), app.window_size, app.view());
+    let found = texts(&mut ui);
+    // 中央の区画の見出しの左の余白 (8) の分を引いた位置が、左の区画の右端
+    let right_edge = found
+        .iter()
+        .filter(|t| t.0 == tr(Lang::Ja, Msg::Viewport3d))
+        .map(|t| t.1.x)
+        .fold(f32::INFINITY, f32::min)
+        - 8.0;
+    let heading: Vec<_> = found
+        .iter()
+        .filter(|t| t.0 == tr(Lang::Ja, Msg::ExplorerPlaybook))
+        .collect();
+    assert_eq!(heading.len(), 2, "the pane title and the tab");
+    for (_, bounds, _) in heading {
+        assert!(
+            bounds.x + bounds.width <= right_edge,
+            "{bounds:?} {right_edge}"
+        );
+        // 文字の枠は区画の幅に丸められるので、折り返していること（2 行以上）も確かめる
+        assert!(bounds.height > 12.0 * 1.3 + 0.5, "{bounds:?}");
+    }
 }
 
 #[test]

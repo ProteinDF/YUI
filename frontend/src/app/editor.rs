@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use iced::Task;
 
+use crate::i18n::error::UiError;
 use crate::i18n::status::Status;
 use crate::pane_view::{
     self, active_document, add_document_tab, attach_documents, close_document_tab,
@@ -165,7 +166,7 @@ impl Yui {
                         if quitting {
                             self.quit_save_queue = None;
                         }
-                        if e != SAVE_CANCELED {
+                        if !matches!(&e, UiError::External(body) if body == SAVE_CANCELED) {
                             let file = self
                                 .documents
                                 .get(id)
@@ -206,9 +207,9 @@ impl Yui {
         let text = doc.content.text();
         let done = move |r| Message::Editor(EditorMessage::SaveCompleted(id, r));
         if save_as {
-            Task::perform(save_file_as(name, text, self.lang), done)
+            Task::perform(save_file_as(name, text), done)
         } else {
-            Task::perform(save_file(doc.path.clone(), name, text, self.lang), done)
+            Task::perform(save_file(doc.path.clone(), name, text), done)
         }
     }
 
@@ -494,7 +495,7 @@ mod tests {
         // 保存のダイアログをキャンセルしたら、閉じない（未保存のまま）
         let _ = app.update(Message::Editor(EditorMessage::SaveCompleted(
             a,
-            Err(SAVE_CANCELED.to_string()),
+            Err(SAVE_CANCELED.into()),
         )));
         assert_eq!(app.close_after_save, None);
         assert!(app.documents.get(a).unwrap().is_dirty);
@@ -532,7 +533,7 @@ mod tests {
         dirty(&mut app, a);
         let _ = app.update(Message::Editor(EditorMessage::SaveCompleted(
             a,
-            Err("disk full".to_string()),
+            Err("disk full".into()),
         )));
         assert!(app.documents.get(a).unwrap().is_dirty);
         let msg = app.status_message.as_ref().unwrap();
@@ -862,7 +863,7 @@ mod tests {
 
     #[test]
     fn test_quit_save_all_aborts_when_a_save_fails_or_is_canceled() {
-        for failure in [SAVE_CANCELED.to_string(), "disk full".to_string()] {
+        for failure in [UiError::from(SAVE_CANCELED), UiError::from("disk full")] {
             let mut app = Yui::default();
             let a = open(&mut app, "a.txt", Some("/w/a.txt"), "A");
             let b = open(&mut app, "Untitled", None, "B");

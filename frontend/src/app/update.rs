@@ -914,10 +914,7 @@ impl Yui {
                     },
                     Err(e) => {
                         self.status_message = Some(StatusMessage::error(
-                            Status::WorkspaceSerializeFailed {
-                                error: &e.text(self.lang),
-                            }
-                            .text(self.lang),
+                            Status::WorkspaceSerializeFailed { error: &e }.text(self.lang),
                         ));
                     }
                 }
@@ -939,10 +936,7 @@ impl Yui {
                     }
                     Err(e) => {
                         self.status_message = Some(StatusMessage::error(
-                            Status::WorkspaceSerializeFailed {
-                                error: &e.text(self.lang),
-                            }
-                            .text(self.lang),
+                            Status::WorkspaceSerializeFailed { error: &e }.text(self.lang),
                         ));
                     }
                 }

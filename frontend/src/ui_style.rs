@@ -7,6 +7,18 @@ use iced::widget::{button, container};
 use iced::{Border, Color, Shadow, Theme, Vector};
 use std::sync::atomic::{AtomicU8, Ordering};
 
+/// ボタンなどに使う記号。同梱の UI フォントに字形のある文字にする（ない文字は豆腐になる。テストで確かめる）
+pub mod symbol {
+    /// 表示中（表示形式の表示 / 非表示の切り替え）
+    pub const VISIBLE: &str = "●";
+    /// 非表示
+    pub const HIDDEN: &str = "○";
+    /// 削除・閉じる
+    pub const CLOSE: &str = "×";
+    /// ターミナルの Tab キー
+    pub const TAB_KEY: &str = "Tab →";
+}
+
 /// UI のテーマ（暗い / 明るい）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeKind {
@@ -761,6 +773,27 @@ pub fn selected_flat_button(_theme: &Theme, status: button::Status) -> button::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbols_have_glyphs_in_the_bundled_font() {
+        let face = ttf_parser::Face::parse(include_bytes!("../assets/NotoSansJP.ttf"), 0)
+            .expect("parse the bundled font");
+        // 定数にした記号と、ほかの画面で文字として書いている記号
+        for text in [
+            symbol::VISIBLE,
+            symbol::HIDDEN,
+            symbol::CLOSE,
+            symbol::TAB_KEY,
+            "⏎ ▶ ◀ ▼ ▶| |◀ ✓ • … · ← → ° ± π Å",
+        ] {
+            for c in text.chars() {
+                assert!(
+                    face.glyph_index(c).is_some(),
+                    "no glyph for {c:?} in {text}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn hex_colors_are_parsed() {

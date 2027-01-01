@@ -341,7 +341,7 @@ pub enum EditorMessage {
     /// 「Save As」ボタン押下
     SaveAs(DocumentId),
     /// ファイル保存完了（`Err("Save canceled")` はダイアログのキャンセル）
-    SaveCompleted(DocumentId, Result<(String, Option<PathBuf>), String>),
+    SaveCompleted(DocumentId, Result<(String, Option<PathBuf>), UiError>),
 }
 
 /// 保存のダイアログがキャンセルされたときの `Err` の文。呼び出し側が比べるので、言語で変えない（画面には出さない）
@@ -379,8 +379,7 @@ pub async fn save_file(
     current_path: Option<PathBuf>,
     suggested_name: Option<String>,
     text_content: String,
-    lang: Lang,
-) -> Result<(String, Option<PathBuf>), String> {
+) -> Result<(String, Option<PathBuf>), UiError> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(path) = current_path {
         match tokio::fs::write(&path, text_content.as_bytes()).await {
@@ -391,19 +390,18 @@ pub async fn save_file(
                     .unwrap_or_else(|| "untitled".to_string());
                 return Ok((name, Some(path)));
             }
-            Err(e) => return Err(UiError::SaveFile(e.to_string()).text(lang)),
+            Err(e) => return Err(UiError::SaveFile(e.to_string())),
         }
     }
 
-    save_file_as(suggested_name, text_content, lang).await
+    save_file_as(suggested_name, text_content).await
 }
 
 /// 「名前を付けて保存」ダイアログを開き、保存する非同期関数
 pub async fn save_file_as(
     suggested_name: Option<String>,
     text_content: String,
-    lang: Lang,
-) -> Result<(String, Option<PathBuf>), String> {
+) -> Result<(String, Option<PathBuf>), UiError> {
     let mut dialog = rfd::AsyncFileDialog::new();
     if let Some(ref name) = suggested_name {
         dialog = dialog.set_file_name(name);
@@ -411,7 +409,7 @@ pub async fn save_file_as(
 
     let handle = match dialog.save_file().await {
         Some(h) => h,
-        None => return Err(SAVE_CANCELED.to_string()),
+        None => return Err(UiError::External(SAVE_CANCELED.to_string())),
     };
 
     let file_name = handle.file_name();
@@ -422,7 +420,7 @@ pub async fn save_file_as(
     let path = None;
 
     if let Err(e) = handle.write(text_content.as_bytes()).await {
-        return Err(UiError::WriteFile(e.to_string()).text(lang));
+        return Err(UiError::WriteFile(e.to_string()));
     }
 
     Ok((file_name, path))

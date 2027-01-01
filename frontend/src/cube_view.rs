@@ -13,7 +13,7 @@ use crate::i18n::error::UiError;
 use crate::i18n::{Lang, Msg, dataset_label, orbital_label, tr};
 use crate::ribbon::RibbonVertex;
 use crate::surface_render::SurfaceMeshEntry;
-use crate::ui_style::palette;
+use crate::ui_style::{palette, symbol};
 use yui_core::cube_iso::{CubeSet, default_isolevel, extract_signed_isosurfaces, grid_peak};
 use yui_core::surface::ScalarGrid;
 use yui_core::surface::SurfaceMesh;
@@ -237,7 +237,7 @@ pub fn view_cube_card<'a, Message: Clone + 'a>(
         Space::new().width(Length::Fixed(6.0)),
         text(&state.file_name).size(11).color(palette().text_faint),
         Space::new().width(Length::Fill),
-        small_button("✕", Some(CubeAction::Close)),
+        small_button(symbol::CLOSE, Some(CubeAction::Close)),
     ]
     .align_y(Alignment::Center);
 

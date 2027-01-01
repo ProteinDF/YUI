@@ -162,7 +162,7 @@ pub async fn export_structure_file(
     lang: Lang,
     suggested_name: Option<String>,
     atom_group: AtomGroup,
-) -> Result<Option<(String, Option<PathBuf>)>, String> {
+) -> Result<Option<(String, Option<PathBuf>)>, UiError> {
     let default_name = suggested_name.unwrap_or_else(|| "structure.pdb".to_string());
     let dialog = rfd::AsyncFileDialog::new()
         .add_filter(tr(lang, Msg::FilterPdb), &["pdb", "ent"])
@@ -175,8 +175,8 @@ pub async fn export_structure_file(
     };
 
     let file_name = handle.file_name();
-    let format = resolve_structure_export_format(&file_name).map_err(|e| e.text(lang))?;
-    let content = export_structure_to_string(&atom_group, format)?;
+    let format = resolve_structure_export_format(&file_name)?;
+    let content = export_structure_to_string(&atom_group, format).map_err(UiError::External)?;
 
     #[cfg(not(target_arch = "wasm32"))]
     let path = Some(handle.path().to_path_buf());
@@ -184,7 +184,7 @@ pub async fn export_structure_file(
     let path = None;
 
     if let Err(e) = handle.write(content.as_bytes()).await {
-        return Err(UiError::WriteStructureFile(e.to_string()).text(lang));
+        return Err(UiError::WriteStructureFile(e.to_string()));
     }
 
     Ok(Some((file_name, path)))

@@ -26,7 +26,7 @@ use crate::log_viewer;
 use crate::menu::{self, MenuTarget};
 use crate::menu_bar::{self, MenuAction, MenuCategory};
 use crate::named_selections::view_named_selections;
-use crate::pane_view::{PaneViewState, ViewId, default_pane_views, view_tab_bar};
+use crate::pane_view::{PaneViewState, ViewId, default_pane_views, title_wrapping, view_tab_bar};
 use crate::project_tree_pane;
 use crate::representation_inspector::{
     RepContextMenuAction, RepContextTarget, view_rep_context_menu, view_representation_inspector,
@@ -1375,22 +1375,23 @@ impl Yui {
                 }
             }));
         }
-        // タブのドラッグ中は、どこでボタンを離しても終わるように、離したことを全体で受ける
-        if self.tab_drag.is_some() {
-            subs.push(iced::event::listen_with(
-                |event, _status, _window| match event {
-                    iced::Event::Mouse(
-                        iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)
-                        | iced::mouse::Event::CursorLeft,
-                    )
-                    | iced::Event::Touch(
-                        iced::touch::Event::FingerLifted { .. }
-                        | iced::touch::Event::FingerLost { .. },
-                    ) => Some(Message::TabDragEnded),
-                    _ => None,
-                },
-            ));
-        }
+        // タブのドラッグは、どこでボタンを離しても終わるように、離したことを全体で受ける。
+        // `tab_drag` があるときだけ購読すると、押すと離すがまとめて届いたときに、離したことを受け取れない
+        // （iced は、イベントを今の購読に配ってから、update して購読を作り直す）。
+        // いつも購読してよい: ドラッグしていなければ、`end_tab_drag` は配置を何も変えない
+        // （落とす先はドラッグ中にしか覚えないので、それを消しても変わらない）。
+        subs.push(iced::event::listen_with(
+            |event, _status, _window| match event {
+                iced::Event::Mouse(
+                    iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)
+                    | iced::mouse::Event::CursorLeft,
+                )
+                | iced::Event::Touch(
+                    iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. },
+                ) => Some(Message::TabDragEnded),
+                _ => None,
+            },
+        ));
         if self.terminal_pane.focused {
             subs.push(iced::event::listen_with(
                 |event, _status, _window| match event {
@@ -1454,20 +1455,20 @@ impl Yui {
                 // 画面と同じ原子・結合・相互作用で、指定の大きさと構図の SVG を作り、保存ダイアログで選んだ場所へ書く
                 let svg = self.export_canvas(&options.canvas, options.width).and_then(
                     |(size, camera)| {
+                        // 再生中（ブラウザ版）は、画面と同じく、分子表面を入れない
+                        let surfaces = if self.playback.hides_surface() {
+                            crate::surface_render::SurfaceBatches::empty_ref()
+                        } else {
+                            &self.surface_batches
+                        };
                         crate::svg_export::render_view_svg(
                             &self.state,
                             &self.model_atom_ranges,
                             &self.resolved_interactions,
-                            // 再生中（ブラウザ版）は、画面と同じく、分子表面を入れない
-                            if self.playback.hides_surface() {
-                                crate::surface_render::SurfaceBatches::empty_ref()
-                            } else {
-                                &self.surface_batches
-                            },
+                            surfaces,
                             &camera,
                             size,
                         )
-                        .map_err(|e| e.text(self.lang))
                     },
                 );
                 let svg = match svg {
@@ -1648,16 +1649,14 @@ impl Yui {
         &self,
         canvas: &crate::canvas::CanvasOptions,
         width: u32,
-    ) -> Result<((u32, u32), yui_core::state::CameraState), String> {
+    ) -> Result<((u32, u32), yui_core::state::CameraState), crate::i18n::error::UiError> {
         // `3D pane` は、最初の分子図（書き出しに使う視点の持ち主）が最後に描かれた大きさの縦横比。
         // まだ描かれていないときは、ウィンドウの縦横比にする
         let pane_aspect = match self.viewport_sizes.get(viewport::ViewportId::Primary) {
             Some((w, h)) => w / h,
             None => self.window_size.width / self.window_size.height.max(1.0),
         };
-        let (w, h) = canvas
-            .size(width, pane_aspect)
-            .map_err(|e| e.text(self.lang))?;
+        let (w, h) = canvas.size(width, pane_aspect)?;
         let points = if canvas.fit_all {
             viewport::fit_target_positions(
                 &self.state.molecule,
@@ -2062,7 +2061,7 @@ impl Yui {
                 let title_bar = pane_grid::TitleBar::new(
                     text(kind.title(self.lang))
                         .size(12)
-                        .wrapping(iced::widget::text::Wrapping::None),
+                        .wrapping(title_wrapping(*kind)),
                 )
                 .padding([4, 8])
                 .style(move |_theme| crate::ui_style::pane_title_style(&palette));
@@ -2096,13 +2095,10 @@ impl Yui {
                 _ => kind.title(self.lang).to_string(),
             };
             let palette = crate::ui_style::palette();
-            let title_bar = pane_grid::TitleBar::new(
-                text(title)
-                    .size(12)
-                    .wrapping(iced::widget::text::Wrapping::None),
-            )
-            .padding([4, 8])
-            .style(move |_theme| crate::ui_style::pane_title_style(&palette));
+            let title_text = text(title).size(12).wrapping(title_wrapping(*kind));
+            let title_bar = pane_grid::TitleBar::new(title_text)
+                .padding([4, 8])
+                .style(move |_theme| crate::ui_style::pane_title_style(&palette));
 
             pane_grid::Content::new(content)
                 .title_bar(title_bar)

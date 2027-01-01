@@ -991,7 +991,7 @@ impl TerminalPaneState {
             .style(crate::ui_style::secondary_button)
             .on_press(TerminalPaneMessage::SendControlKey(vec![0x03]));
 
-        let tab_btn = button(text("Tab ⇥").size(12))
+        let tab_btn = button(text(crate::ui_style::symbol::TAB_KEY).size(12))
             .style(crate::ui_style::secondary_button)
             .on_press(TerminalPaneMessage::SendControlKey(vec![0x09]));
 
