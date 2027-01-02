@@ -9,3 +9,6 @@ description = "A PTY session (a local shell) for YUI: the backend's terminal and
 portable-pty = "0.9"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }

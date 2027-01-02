@@ -161,6 +161,11 @@ pub fn spawn_pty_session(
 
             // セッション終了時に子プロセスを終了
             let _ = child.kill();
+            // macOS では、読まれない出力が残った端末を開いたままだと子プロセスの終了が進まないことがある
+            drop(writer);
+            drop(master_for_resize);
+            // kill だけでは終わったプロセスが残る（ゾンビ）ことがある
+            let _ = child.wait();
         })?;
 
     Ok(PtySessionHandle {
@@ -168,4 +173,115 @@ pub fn spawn_pty_session(
         output_rx,
         master,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    // プロセスの状態を調べる（残っていなければ None、ゾンビなら "Z" で始まる）
+    fn process_state(pid: u32) -> Option<String> {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps を実行できない");
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    // 出力を集めながら、指定した文字列が出るまで待つ（最大 10 秒）
+    async fn wait_for_output(session: &mut PtySessionHandle, needle: &str) -> Vec<u8> {
+        let mut collected = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, session.output_rx.recv()).await {
+                Ok(Some(chunk)) => {
+                    collected.extend_from_slice(&chunk);
+                    if String::from_utf8_lossy(&collected).contains(needle) {
+                        return collected;
+                    }
+                }
+                _ => panic!(
+                    "指定した出力が来なかった: {needle:?} / 受信済み: {:?}",
+                    String::from_utf8_lossy(&collected)
+                ),
+            }
+        }
+    }
+
+    // シェルの PID を調べる
+    async fn shell_pid(session: &mut PtySessionHandle) -> u32 {
+        session
+            .input_tx
+            .send(TerminalCommand::Input(b"echo \"PID=$$=\"\n".to_vec()))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut collected = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, session.output_rx.recv()).await {
+                Ok(Some(chunk)) => {
+                    collected.extend_from_slice(&chunk);
+                    let text = String::from_utf8_lossy(&collected);
+                    // 打った文字のこだまは "PID=$$=" なので、数字だけのものを探す
+                    for (i, _) in text.match_indices("PID=") {
+                        let rest = &text[i + 4..];
+                        if let Some(end) = rest.find('=') {
+                            let digits = &rest[..end];
+                            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                                return digits.parse().unwrap();
+                            }
+                        }
+                    }
+                }
+                _ => panic!(
+                    "PID が出なかった / 受信済み: {:?}",
+                    String::from_utf8_lossy(&collected)
+                ),
+            }
+        }
+    }
+
+    // プロセスが消えるのを待つ（最大 10 秒）
+    async fn wait_until_gone(pid: u32) {
+        let mut last = process_state(pid);
+        for _ in 0..200 {
+            if process_state(pid).is_none() {
+                return;
+            }
+            last = process_state(pid);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("プロセス {pid} が残っている（状態: {last:?}）");
+    }
+
+    #[tokio::test]
+    async fn closing_the_session_reaps_the_shell() {
+        let mut session = spawn_pty_session(24, 80).unwrap();
+        let pid = shell_pid(&mut session).await;
+        drop(session);
+        wait_until_gone(pid).await;
+    }
+
+    #[tokio::test]
+    async fn closing_the_session_reaps_a_shell_that_ignores_hangup() {
+        let mut session = spawn_pty_session(24, 80).unwrap();
+        let pid = shell_pid(&mut session).await;
+        session
+            .input_tx
+            .send(TerminalCommand::Input(b"trap '' HUP\n".to_vec()))
+            .await
+            .unwrap();
+        session
+            .input_tx
+            .send(TerminalCommand::Input(b"echo READY=$((40+2))=\n".to_vec()))
+            .await
+            .unwrap();
+        wait_for_output(&mut session, "READY=42=").await;
+        drop(session);
+        wait_until_gone(pid).await;
+    }
 }

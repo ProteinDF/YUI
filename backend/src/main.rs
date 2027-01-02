@@ -604,7 +604,13 @@ async fn handle_socket(
 
     let state_clone = state.clone();
     let mut recv_task = tokio::spawn(async move {
-        while let Some(Ok(Message::Binary(bin_data))) = receiver.next().await {
+        while let Some(Ok(message)) = receiver.next().await {
+            let bin_data = match message {
+                Message::Binary(data) => data,
+                Message::Close(_) => break,
+                // Ping への返事は axum が自動で送る。ここで終えると、接続が切れる
+                _ => continue,
+            };
             // pack_collab_packet ベースの差分同期デコード
             if let Ok((header, delta)) = unpack_collab_packet(&bin_data) {
                 // ヘッダーの `role_token`（古いクライアントが、固定の番号を入れる）は、使わない
@@ -907,7 +913,7 @@ async fn handle_terminal_socket(socket: WebSocket, rows: u16, cols: u16) {
     let input_tx = session.input_tx;
 
     // タスク 1: PTY からの出力を WebSocket へ転送 (TerminalOutput)
-    let pty_to_ws = tokio::spawn(async move {
+    let mut pty_to_ws = tokio::spawn(async move {
         while let Some(data) = output_rx.recv().await {
             if ws_sender.send(Message::Binary(data.into())).await.is_err() {
                 break;
@@ -916,7 +922,7 @@ async fn handle_terminal_socket(socket: WebSocket, rows: u16, cols: u16) {
     });
 
     // タスク 2: WebSocket からの入力を PTY へ転送 (TerminalInput)
-    let ws_to_pty = tokio::spawn(async move {
+    let mut ws_to_pty = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_receiver.next().await {
             match msg {
                 Message::Binary(bytes) => {
@@ -970,10 +976,10 @@ async fn handle_terminal_socket(socket: WebSocket, rows: u16, cols: u16) {
         }
     });
 
-    // いずれかのタスクが終了したら終了
+    // いずれかのタスクが終了したら、もう一方を止める（止めないと `ws_to_pty` の `input_tx` が残り、PTY の後始末が始まらない）
     tokio::select! {
-        _ = pty_to_ws => {},
-        _ = ws_to_pty => {},
+        _ = (&mut pty_to_ws) => ws_to_pty.abort(),
+        _ = (&mut ws_to_pty) => pty_to_ws.abort(),
     }
 }
 
@@ -2396,11 +2402,15 @@ mod tests {
 
     impl RawWsClient {
         async fn connect(addr: std::net::SocketAddr, log_path: &str) -> Self {
+            Self::connect_to(addr, &format!("/api/logs?path={log_path}")).await
+        }
+
+        async fn connect_to(addr: std::net::SocketAddr, path_and_query: &str) -> Self {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
             let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
             let req = format!(
-                "GET /api/logs?path={log_path} HTTP/1.1\r\n\
+                "GET {path_and_query} HTTP/1.1\r\n\
                  Host: 127.0.0.1:{}\r\n\
                  Authorization: Bearer {TEST_HOST_TOKEN}\r\n\
                  Upgrade: websocket\r\n\
@@ -2447,31 +2457,62 @@ mod tests {
             true
         }
 
+        // 1 フレーム読む（opcode と中身）。切断なら None。
+        async fn read_frame(&mut self) -> Option<(u8, Vec<u8>)> {
+            if !self.ensure_bytes(2).await {
+                return None;
+            }
+            let opcode = self.buf[0] & 0x0f;
+            assert_eq!(self.buf[1] & 0x80, 0, "Server frames must not be masked");
+            let len_code = (self.buf[1] & 0x7f) as usize;
+            let (header_len, payload_len) = if len_code < 126 {
+                (2, len_code)
+            } else if len_code == 126 {
+                if !self.ensure_bytes(4).await {
+                    return None;
+                }
+                let len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+                (4, len)
+            } else {
+                if !self.ensure_bytes(10).await {
+                    return None;
+                }
+                let bytes: [u8; 8] = self.buf[2..10].try_into().unwrap();
+                (10, u64::from_be_bytes(bytes) as usize)
+            };
+            if !self.ensure_bytes(header_len + payload_len).await {
+                return None;
+            }
+            let payload = self.buf[header_len..header_len + payload_len].to_vec();
+            self.buf.drain(..header_len + payload_len);
+            Some((opcode, payload))
+        }
+
         async fn read_log_message(&mut self) -> crate::log_stream::LogStreamMessage {
             loop {
-                assert!(self.ensure_bytes(2).await, "Unexpected EOF before frame");
-                let opcode = self.buf[0] & 0x0f;
-                assert_eq!(self.buf[1] & 0x80, 0, "Server frames must not be masked");
-                let len_code = (self.buf[1] & 0x7f) as usize;
-                let (header_len, payload_len) = if len_code < 126 {
-                    (2, len_code)
-                } else if len_code == 126 {
-                    assert!(self.ensure_bytes(4).await, "Unexpected EOF in length");
-                    let len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
-                    (4, len)
-                } else {
-                    assert!(self.ensure_bytes(10).await, "Unexpected EOF in length");
-                    let bytes: [u8; 8] = self.buf[2..10].try_into().unwrap();
-                    (10, u64::from_be_bytes(bytes) as usize)
-                };
-                let total_len = header_len + payload_len;
-                assert!(self.ensure_bytes(total_len).await, "Unexpected EOF in body");
-                let payload = self.buf[header_len..total_len].to_vec();
-                self.buf.drain(..total_len);
+                let (opcode, payload) = self
+                    .read_frame()
+                    .await
+                    .expect("Unexpected EOF before frame");
                 if opcode == 0x01 {
                     return serde_json::from_slice(&payload).unwrap();
                 }
             }
+        }
+
+        // 125 バイトまでのフレームを mask 付きで送る。
+        async fn send_masked(&mut self, opcode: u8, payload: &[u8]) {
+            use tokio::io::AsyncWriteExt;
+
+            assert!(payload.len() <= 125);
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let mut frame = Vec::with_capacity(2 + 4 + payload.len());
+            frame.push(0x80 | opcode);
+            frame.push(0x80 | payload.len() as u8);
+            frame.extend_from_slice(&mask);
+            frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+            self.stream.write_all(&frame).await.unwrap();
+            self.stream.flush().await.unwrap();
         }
 
         async fn send_masked_close(&mut self) {
@@ -2607,5 +2648,105 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(10), check).await;
         server.abort();
         result.expect("Timed out waiting for remaining log WebSocket client");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exiting_the_shell_closes_the_terminal_connection_and_reaps_it() {
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (addr, server) = spawn_test_log_server(temp_dir.path().to_path_buf()).await;
+        let check = async {
+            let mut client = RawWsClient::connect_to(addr, "/api/terminal?rows=24&cols=80").await;
+            client.send_masked(0x01, b"echo \"PID=$$=\"\n").await;
+            // Binary フレームの出力から数字の PID を読む（最大 10 秒）
+            let pid = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut collected = Vec::new();
+                loop {
+                    let (opcode, payload) = client.read_frame().await.expect("切断された");
+                    if opcode != 0x02 {
+                        continue;
+                    }
+                    collected.extend_from_slice(&payload);
+                    let text = String::from_utf8_lossy(&collected);
+                    let mut found = None;
+                    for (i, _) in text.match_indices("PID=") {
+                        let rest = &text[i + 4..];
+                        if let Some(end) = rest.find('=') {
+                            let digits = &rest[..end];
+                            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                                found = Some(digits.parse::<u32>().unwrap());
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(pid) = found {
+                        break pid;
+                    }
+                }
+            })
+            .await
+            .expect("PID が出なかった");
+            client.send_masked(0x01, b"exit\n").await;
+            // クライアントからは閉じない。シェルが消えるのを待つ。
+            let mut gone = false;
+            for _ in 0..200 {
+                let output = std::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", &pid.to_string()])
+                    .output()
+                    .expect("ps を実行できない");
+                if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
+                    gone = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(gone, "プロセス {pid} が残っている");
+        };
+        let result = tokio::time::timeout(Duration::from_secs(15), check).await;
+        server.abort();
+        result.expect("Timed out in terminal exit test");
+    }
+
+    #[tokio::test]
+    async fn a_ping_does_not_close_the_collaboration_connection() {
+        use std::time::Duration;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (addr, server) = spawn_test_log_server(temp_dir.path().to_path_buf()).await;
+        let check = async {
+            let mut client = RawWsClient::connect_to(addr, "/api/collab").await;
+            // 最初の Binary フレーム（初期同期）を読む
+            let (opcode, _) = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let (opcode, payload) = client.read_frame().await.expect("切断された");
+                    if opcode == 0x02 {
+                        break (opcode, payload);
+                    }
+                }
+            })
+            .await
+            .expect("最初のフレームが来なかった");
+            assert_eq!(opcode, 0x02);
+            for _ in 0..2 {
+                client.send_masked(0x09, b"yui").await;
+                let (opcode, payload) = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let (opcode, payload) = client.read_frame().await.expect("切断された");
+                        if opcode == 0x0a {
+                            break (opcode, payload);
+                        }
+                    }
+                })
+                .await
+                .expect("Pong が来なかった");
+                assert_eq!(opcode, 0x0a);
+                assert_eq!(payload, b"yui");
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(15), check).await;
+        server.abort();
+        result.expect("Timed out in collab ping test");
     }
 }
