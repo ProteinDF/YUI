@@ -56,6 +56,7 @@ and this project adheres to [Calendar Versioning](https://calver.org/) (`YYYY.MM
 - In Japanese, a failed save no longer says twice that nothing was saved.
 - Tailing a log no longer keeps `yui-backend` using CPU continuously while the watched file exists (including while connected), and closing the app while no lines are being written no longer leaves the watcher running or CPU usage high. Watchers for files that do not exist yet also end after disconnection. Checked with automated tests and measurements on Linux; macOS and Windows are not checked.
 - Auto Scroll in the Log Viewer now follows the end of the log as new lines arrive, filters or pane sizes change, or the tab is moved, and turns off automatically when scrolling up while keeping the current scroll position until toggled back on.
+- With Auto Scroll off, the Log Viewer keeps the line you are reading in place when old lines are removed after 5,000 lines. If that line itself is removed, the oldest remaining line is shown.
 - The window icon of the desktop app is now 128 x 128: the 256 x 256 version was too large for the X11 request limit, so the window had no icon on X11.
 - The macOS app bundle (the dmg) carries an `icon.icns` built from the app icon, so the Dock and Finder show the icon.
 - The terminal takes the keyboard as soon as it connects, so typing works without clicking the screen first. The input line below the screen can be hidden with "Hide input line" (the quick keys Ctrl+C, Tab, Copy and Paste stay); it is shown by default.

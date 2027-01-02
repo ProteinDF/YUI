@@ -3,13 +3,15 @@
 //! architecture.md 13.3節・13.4節に基づき、tail -f 風の自動スクロール、
 //! リングバッファ（上限行数）、部分文字列フィルタリング、ファイル監視接続を提供します。
 
+use std::cell::Cell;
+
 use iced::widget::{button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Fill, Length};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::error::UiError;
 use crate::i18n::{self, Lang, Msg, tr};
-use crate::log_follow::LogFollow;
+use crate::log_follow::{Anchor, LogFollow};
 
 /// ログストリーミングメッセージ（backend と共通仕様）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,10 @@ pub struct LogViewerState {
     pub path_input: String,
     pub active_log_path: Option<String>,
     pub status: LogViewerStatus,
+    /// これまでに先頭から消えた行数。行の通し番号の起点
+    dropped_lines: u64,
+    /// Auto Scroll が OFF のときに読んでいる行。画面を作り直しても残す
+    anchor: Cell<Option<Anchor>>,
     /// 最後に `open_local` で開いたローカルファイルのパス（Disconnect → Connect の再接続判定に使う）
     #[cfg(not(target_arch = "wasm32"))]
     local_log_path: Option<std::path::PathBuf>,
@@ -116,6 +122,8 @@ impl Default for LogViewerState {
             path_input: String::from("job.log"),
             active_log_path: None,
             status: LogViewerStatus::Idle,
+            dropped_lines: 0,
+            anchor: Cell::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             local_log_path: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -167,11 +175,15 @@ impl LogViewerState {
         if self.lines.len() > self.max_lines {
             let overflow = self.lines.len() - self.max_lines;
             self.lines.drain(0..overflow);
+            self.dropped_lines += overflow as u64;
         }
     }
 
     pub fn clear(&mut self) {
+        // 通し番号を使い回さないため、消す前の行数も dropped_lines に足す
+        self.dropped_lines += self.lines.len() as u64;
         self.lines.clear();
+        self.anchor.set(None);
         self.scroll_offset_y = 0.0;
     }
 
@@ -332,7 +344,9 @@ impl LogViewerState {
 
         // ログテキスト表示
         let mut log_column = column![].spacing(2);
-        for (_idx, line) in self.filtered_lines() {
+        let mut rows = Vec::new();
+        for (idx, line) in self.filtered_lines() {
+            rows.push(self.dropped_lines + idx as u64);
             log_column = log_column.push(text(line.to_string()).size(12));
         }
 
@@ -349,7 +363,14 @@ impl LogViewerState {
                 LogViewerMessage::Scrolled { offset_y, max_y }
             });
 
-        let follow_view = LogFollow::new(scroll_view, self.auto_scroll, self.scroll_offset_y);
+        let follow_view = LogFollow::new(
+            scroll_view,
+            self.auto_scroll,
+            self.scroll_offset_y,
+            rows,
+            self.dropped_lines,
+            &self.anchor,
+        );
 
         column![container(toolbar).padding([6, 8]), follow_view]
             .spacing(2)
@@ -705,6 +726,65 @@ mod ui_tests {
             self.cache = ui.into_cache();
             (translation_y, line_visible)
         }
+
+        // probe 行の画面上の y（見えていなければ None）
+        fn line_screen_y(&mut self, viewer: &LogViewerState, probe: &str) -> Option<f32> {
+            let cache = std::mem::take(&mut self.cache);
+            let view = viewer.view(Lang::En);
+            let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
+
+            let mut text_op = Selector::find(probe);
+            let mut boxed = operation::black_box(&mut text_op);
+            ui.operate(&self.renderer, &mut boxed);
+            drop(boxed);
+            let result = match text_op.finish() {
+                operation::Outcome::Some(Some(found)) => found.visible_bounds().map(|b| b.y),
+                _ => None,
+            };
+
+            self.cache = ui.into_cache();
+            result
+        }
+
+        // ホイールで lines 分だけスクロールし、出たメッセージを viewer に渡す
+        fn scroll(&mut self, viewer: &mut LogViewerState, lines: f32) {
+            let cache = std::mem::take(&mut self.cache);
+            let view = viewer.view(Lang::En);
+            let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
+
+            let cursor = iced::mouse::Cursor::Available(iced::Point::new(
+                self.size.width / 2.0,
+                self.size.height / 2.0,
+            ));
+            let mut messages = Vec::new();
+            ui.update(
+                &[wheel_lines_event(lines)],
+                cursor,
+                &mut self.renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            self.cache = ui.into_cache();
+            for msg in messages {
+                viewer.handle_message(msg);
+            }
+        }
+    }
+
+    // candidates のうち画面の中ほど（y 150〜250）に見える最初の行を探す
+    fn find_middle_probe(
+        harness: &mut UiHarness,
+        viewer: &LogViewerState,
+        candidates: &[String],
+    ) -> (String, f32) {
+        for probe in candidates {
+            if let Some(y) = harness.line_screen_y(viewer, probe)
+                && (150.0..=250.0).contains(&y)
+            {
+                return (probe.clone(), y);
+            }
+        }
+        panic!("no probe line in middle of screen");
     }
 
     #[test]
@@ -855,5 +935,134 @@ mod ui_tests {
         harness.size = iced::Size::new(800.0, 240.0);
         let (_, vis_resized) = harness.inspect(&viewer, "line 419");
         assert!(vis_resized);
+    }
+
+    #[test]
+    fn test_trim_keeps_reading_line_in_place() {
+        let _gpu = crate::test_gpu::lock();
+        let mut harness = UiHarness::new(iced::Size::new(800.0, 400.0));
+        let mut viewer = LogViewerState::new();
+        viewer.max_lines = 300;
+        viewer.push_lines(make_lines(0, 300));
+        harness.inspect(&viewer, "line 0");
+        harness.scroll(&mut viewer, 5.0);
+        assert!(!viewer.auto_scroll);
+        let candidates: Vec<String> = (0..300).map(|i| format!("line {i}")).collect();
+        let (probe, y0) = find_middle_probe(&mut harness, &viewer, &candidates);
+
+        for next in 300..360 {
+            viewer.push_lines(make_lines(next, next + 1));
+            let y = harness
+                .line_screen_y(&viewer, &probe)
+                .expect("probe line visible");
+            assert!((y - y0).abs() <= 1.0, "probe moved: {y0} -> {y}");
+        }
+    }
+
+    #[test]
+    fn test_trim_with_wrapped_lines_keeps_reading_line_in_place() {
+        let _gpu = crate::test_gpu::lock();
+        let mut harness = UiHarness::new(iced::Size::new(800.0, 400.0));
+        let mut viewer = LogViewerState::new();
+        viewer.max_lines = 300;
+        viewer.push_lines(make_lines(0, 300));
+        let long = "long ".repeat(200);
+        for line in &mut viewer.lines[..20] {
+            *line = long.clone();
+        }
+        harness.inspect(&viewer, "line 0");
+        harness.scroll(&mut viewer, 5.0);
+        assert!(!viewer.auto_scroll);
+        let candidates: Vec<String> = (0..300).map(|i| format!("line {i}")).collect();
+        let (probe, y0) = find_middle_probe(&mut harness, &viewer, &candidates);
+
+        viewer.push_lines(make_lines(300, 320));
+        let y = harness
+            .line_screen_y(&viewer, &probe)
+            .expect("probe line visible");
+        assert!((y - y0).abs() <= 1.0, "probe moved: {y0} -> {y}");
+    }
+
+    #[test]
+    fn test_trim_with_filter_keeps_reading_line_in_place() {
+        let _gpu = crate::test_gpu::lock();
+        let mut harness = UiHarness::new(iced::Size::new(800.0, 400.0));
+        let mut viewer = LogViewerState::new();
+        viewer.max_lines = 300;
+        viewer.push_lines(make_lines(0, 300));
+        for (i, line) in viewer.lines.iter_mut().enumerate() {
+            *line = if i % 2 == 0 {
+                format!("keep {i}")
+            } else {
+                format!("skip {i}")
+            };
+        }
+        viewer.handle_message(LogViewerMessage::FilterChanged("keep".to_string()));
+        harness.inspect(&viewer, "line 0");
+        harness.scroll(&mut viewer, 5.0);
+        assert!(!viewer.auto_scroll);
+        let candidates: Vec<String> = (0..300)
+            .filter(|i| i % 2 == 0)
+            .map(|i| format!("keep {i}"))
+            .collect();
+        let (probe, y0) = find_middle_probe(&mut harness, &viewer, &candidates);
+
+        let added: Vec<String> = (300..330)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("keep {i}")
+                } else {
+                    format!("skip {i}")
+                }
+            })
+            .collect();
+        viewer.push_lines(added);
+        let y = harness
+            .line_screen_y(&viewer, &probe)
+            .expect("probe line visible");
+        assert!((y - y0).abs() <= 1.0, "probe moved: {y0} -> {y}");
+    }
+
+    #[test]
+    fn test_trim_of_reading_line_moves_to_top() {
+        let _gpu = crate::test_gpu::lock();
+        let mut harness = UiHarness::new(iced::Size::new(800.0, 400.0));
+        let mut viewer = LogViewerState::new();
+        viewer.max_lines = 300;
+        viewer.push_lines(make_lines(0, 300));
+        harness.inspect(&viewer, "line 0");
+        harness.scroll(&mut viewer, 5.0);
+        assert!(!viewer.auto_scroll);
+        let candidates: Vec<String> = (0..300).map(|i| format!("line {i}")).collect();
+        let _probe = find_middle_probe(&mut harness, &viewer, &candidates);
+
+        // 300 行以上追加して、読んでいた行をすべて上限で消す
+        viewer.push_lines(make_lines(300, 601));
+        // 残る最初の行は line 301
+        let (y, visible) = harness.inspect(&viewer, "line 301");
+        assert_eq!(y, 0.0);
+        assert!(visible);
+    }
+
+    #[test]
+    fn test_trim_while_hidden_restores_reading_line() {
+        let _gpu = crate::test_gpu::lock();
+        let mut harness = UiHarness::new(iced::Size::new(800.0, 400.0));
+        let mut viewer = LogViewerState::new();
+        viewer.max_lines = 300;
+        viewer.push_lines(make_lines(0, 300));
+        harness.inspect(&viewer, "line 0");
+        harness.scroll(&mut viewer, 5.0);
+        assert!(!viewer.auto_scroll);
+        let candidates: Vec<String> = (0..300).map(|i| format!("line {i}")).collect();
+        let (probe, y0) = find_middle_probe(&mut harness, &viewer, &candidates);
+
+        // 隠れている間に画面を作り直してから追加する
+        harness.cache = Cache::new();
+        viewer.push_lines(make_lines(300, 310));
+        let y = harness
+            .line_screen_y(&viewer, &probe)
+            .expect("probe line visible");
+        assert!((y - y0).abs() <= 1.0, "probe moved: {y0} -> {y}");
     }
 }
